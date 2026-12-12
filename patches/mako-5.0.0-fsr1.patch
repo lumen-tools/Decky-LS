@@ -5043,6 +5043,84 @@ index 0bc933a..3fd24c6 100644
          }
      } sourceCapCompletion{sourceDeadlinePreparation
          ? std::optional{limiterDeadline} : std::nullopt};
+diff --git a/engine/mako-render/src/swapchain/profile.cpp b/engine/mako-render/src/swapchain/profile.cpp
+index 0ce6ce0..d6decf1 100644
+--- a/engine/mako-render/src/swapchain/profile.cpp
++++ b/engine/mako-render/src/swapchain/profile.cpp
+@@ -123,6 +123,8 @@ void Swapchain::applyGamescopeFocus(const DiagnosticsClock::time_point now) {
+             pauseForExternalInterruption();
+     }
+     this->steamMenuSuspended = suspended;
++    // lumen-tools (LS Deck 1.5.1): count the menu's stop and start of frame generation
++    this->noteGenerationState(eligible && returned);
+     if (present_diagnostics::enabled() &&
+             (!this->focusReported || focused != this->lastReportedGameFocus || returned)) {
+         try {
+diff --git a/engine/mako-render/src/swapchain/status.cpp b/engine/mako-render/src/swapchain/status.cpp
+index cbcb330..9a31f2d 100644
+--- a/engine/mako-render/src/swapchain/status.cpp
++++ b/engine/mako-render/src/swapchain/status.cpp
+@@ -3,6 +3,10 @@
+ #include "swapchain/swapchain.hpp"
+ 
+ #include <algorithm>
++#include <atomic>
++#include <iostream>
++#include <sstream>
++#include <unistd.h>
+ #include <optional>
+ #include <string>
+ #include <string_view>
+@@ -169,4 +173,34 @@ void Swapchain::publishRuntimeStatus(const std::string_view reason) noexcept {
+             }
+             : this->runtimeStatusState.error,
+     });
++    this->noteGenerationState(false);
++}
++
++// Modified by lumen-tools (2026) for LS Deck 1.5.1: one count for every start and every stop of
++// frame generation, whatever the reason (game start, a new swapchain, Frame Generation switched
++// on or off, a Steam menu, a refresh-rate threshold, a stop after failures). The count belongs to
++// the process and only grows, so whoever reads the log sees from a higher number that generation
++// started or stopped since, even when it was off for a moment only. One line per change.
++void Swapchain::noteGenerationState(const bool restarted) noexcept {
++    static std::atomic<uint64_t> sequence{0};
++    const bool active =
++        effectiveFrameGenerationEnabled(this->profile, this->gamescopeRefreshHz) &&
++        !this->destinationImages.empty() &&
++        !this->recoveryState.lostBackendStopped &&
++        !this->steamMenuSuspended;
++    uint64_t count = 0;
++    if (active != this->generationStateActive)
++        count = 1;
++    else if (active && restarted)
++        count = 2;  // back from a menu too short to be seen as one: a stop and a start
++    if (!count)
++        return;
++    this->generationStateActive = active;
++    const auto now = sequence.fetch_add(count, std::memory_order_relaxed) + count;
++    try {
++        std::ostringstream line;
++        line << "MAKO Renderer: LS Deck: operation=generation-state active=" << active
++             << " sequence=" << now << " pid=" << getpid() << '\n';
++        std::cerr << line.str();
++    } catch (...) {}
+ }
+diff --git a/engine/mako-render/src/swapchain/swapchain.hpp b/engine/mako-render/src/swapchain/swapchain.hpp
+index 5171854..8ba754f 100644
+--- a/engine/mako-render/src/swapchain/swapchain.hpp
++++ b/engine/mako-render/src/swapchain/swapchain.hpp
+@@ -278,6 +278,10 @@ namespace mako::layer {
+         GamescopeFocusFeedback gamescopeFocus;
+         GenerationPolicyResetGate generationPolicyResetGate;
+         bool steamMenuSuspended{false};
++        // Modified by lumen-tools (2026) for LS Deck 1.5.1: whether this swapchain generates
++        // frames right now, as last counted by noteGenerationState().
++        bool generationStateActive{false};
++        void noteGenerationState(bool restarted) noexcept;
+         bool gamescopeFocusInitialized{false};
+         uint64_t lastFocusReturnSequence{0};
+         std::optional<bool> lastReportedGameFocus;
 diff --git a/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp b/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp
 index 2f3da77..89f8f34 100644
 --- a/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp

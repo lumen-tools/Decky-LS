@@ -736,8 +736,8 @@ MANGOHUD_DIR = os.path.join(HOME, ".local", "share", "ls-deck", "mangohud")
 # settings file every 100 ms and reads it 100 ms after a change: up to 0.2 s go by before each write
 # takes effect, so 0.8 s leave the game at least 0.6 s without the limit.
 REALIGN_SECONDS = 0.8
-# after a start of frame generation or a change of the screen's refresh rate: realign once more
-# after 2 s, when MAKO has warmed up again and gamescope has settled
+# after a start of frame generation: realign once more after 2 s, when MAKO has warmed up again
+# and gamescope has settled
 REALIGN_AGAIN = (2.0,)
 MANGOHUD_LAYER_DIRS = [
     "/usr/share/vulkan/implicit_layer.d",
@@ -1174,8 +1174,9 @@ PLAN_RE = re.compile(
 
 
 FOCUS_RE = re.compile(r"operation=gamescope-focus .*?state=(\S+) .*?generation_suspended=(\d)")
-# gamescope counts every return to the game: a Steam menu, however short, is never missed
-RETURN_RE = re.compile(r"\breturn_sequence=(\d+)")
+# MAKO (this plugin's build) counts every start and stop of frame generation, whatever the reason;
+# the count only grows, so a start between two looks is never missed (Plugin._align)
+GENERATION_RE = re.compile(r"operation=generation-state active=(\d) sequence=(\d+) pid=(\d+)")
 PROBLEM_RE = re.compile(r"MAKO.*\b(error|failed|unavailable)\b", re.I)
 TAIL_BYTES = 128 * 1024
 
@@ -1228,12 +1229,13 @@ def _read_log(appid: str) -> dict:
                     "output": 1000.0 / interval if interval > 0 else 0.0,
                 }
             continue
+        m = GENERATION_RE.search(line)
+        if m:
+            out["generation"] = (m.group(1) == "1", (int(m.group(3)), int(m.group(2))))
+            continue
         m = FOCUS_RE.search(line)
         if m:
             suspended = m.group(2) == "1"
-            r = RETURN_RE.search(line)
-            if r:
-                out["returns"] = int(r.group(1))
             continue
         if PROBLEM_RE.search(line) and "present diagnostics" not in line:
             out["problem"] = line.strip()[:240]
@@ -1323,7 +1325,6 @@ def live_status(appid: str, changed: float = 0, compare: bool = False) -> dict:
                 return {**out, "state": "stale"}
             out["real_fps"] = real
             out["menu_pause"] = bool(log.get("suspended"))
-            out["returns"] = log.get("returns")
             plan = log.get("plan")
             if out["adaptive"] and plan:
                 target = plan["target"] or out["target"] or 60
@@ -1476,9 +1477,9 @@ class Plugin:
         decky.logger.info(f"{PLUGIN_NAME} ready")
 
     def _generating(self) -> dict:
-        """{appid: (frame generation runs now, gamescope's count of returns to the game)} for every
-        running game whose real frames MangoHud holds (Fixed mode). Not running while a Steam menu
-        has focus (MAKO pauses generation then)."""
+        """{appid: (frame generation runs, (pid, MAKO's count of its starts and stops))} for every
+        running game whose real frames MangoHud holds (Fixed mode with a limit), from the last such
+        line in MAKO's log; None while there is none yet."""
         out = {}
         for appid, g in list(self.store.data["games"].items()):
             if mangohud_limit(g) <= 0:
@@ -1486,8 +1487,7 @@ class Plugin:
             sess = _read_session(appid)
             if not sess or not sess.get("mangohud") or not _game_running(appid, sess):
                 continue
-            st = live_status(appid, 0, self.store.compare_active(appid))
-            out[appid] = (st.get("state") == "active" and not st.get("menu_pause"), st.get("returns"))
+            out[appid] = _read_log(appid).get("generation")
         return out
 
     def _realign(self, appid: str, why: str = "frame generation started"):
@@ -1511,51 +1511,39 @@ class Plugin:
         decky.logger.info(f"game {appid}: real frames realigned to the screen, {why} (limit {limit}, {method})")
 
     async def _align(self):
-        """Every half second. The real frames are realigned to the screen (see _realign) whenever
-        frame generation starts after it was off (game start, Frame Generation or Compare switched
-        on), whenever the game got its focus back from a Steam menu (gamescope counts each return,
-        so a menu that was open for less than half a second is not missed either), and whenever the
-        screen's refresh rate changed (Steam or this plugin switch it; a new refresh rate moves the
-        screen's refreshes). Each time once more after 2 s (REALIGN_AGAIN), when MAKO
-        has warmed up again after a menu and gamescope has settled. Only then: never in the middle
-        of playing (owner's decision)."""
-        before = {}  # appid -> (generating, returns)
-        due = {}  # appid -> [(monotonic time, why)] of the realigns still to come
-        refresh = None  # the screen's refresh rate (gamescope), read while a game generates
+        """Every half second: whenever frame generation started, the real frames are realigned to
+        the screen (see _realign), and once more 2 s later (REALIGN_AGAIN), when MAKO has warmed up
+        again and gamescope has settled. MAKO counts every start and stop of frame generation (game
+        start, a new swapchain, Frame Generation or Compare switched on, back from a Steam menu)
+        and the count only grows: a higher count with generation running means it started since
+        the last look, also when it was off for a moment only. Only then: never in the middle of
+        playing (owner's decision)."""
+        seen = {}  # appid -> (pid, count) last seen
+        due = {}  # appid -> monotonic time of the second realign
         while True:
             await asyncio.sleep(0.5)
             try:
                 now = await self._run(self._generating)
                 t = time.monotonic()
-                hz = await self._run(_xprop_root, "GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK") \
-                    if any(on for on, _ in now.values()) else None
-                hz_changed = hz is not None and refresh is not None and hz != refresh
-                if hz is not None:
-                    refresh = hz
-                for appid, (on, returns) in now.items():
-                    was_on, was_returns = before.get(appid, (False, None))
-                    why = None
-                    if on and not was_on:
-                        why = "frame generation started"
-                    elif on and returns is not None and was_returns is not None and returns != was_returns:
-                        why = "back from a Steam menu"
-                    elif on and hz_changed:
-                        why = f"refresh rate {hz} Hz"
-                    if not on:
+                for appid in list(seen):
+                    if appid not in now:  # game ended or no longer limited by MangoHud
+                        del seen[appid]
                         due.pop(appid, None)
-                    elif why:
-                        await self._run(self._realign, appid, why)
-                        due[appid] = [(t + s, f"{s:g} s after: {why}") for s in REALIGN_AGAIN]
-                    elif due.get(appid) and t >= due[appid][0][0]:
-                        _, later = due[appid].pop(0)
-                        await self._run(self._realign, appid, later)
-                    # a game that is not generating keeps its last count, so a return is seen
-                    # once generation runs again
-                    before[appid] = (on, returns if returns is not None else was_returns)
-                for appid in list(before):
-                    if appid not in now:
-                        del before[appid]
+                for appid, state in now.items():
+                    if state is None:  # no line yet, or the log was just trimmed: nothing changed
+                        on, started = appid in due, False
+                    else:
+                        on, count = state
+                        started = on and seen.get(appid) != count
+                        seen[appid] = count
+                    if started:
+                        await self._run(self._realign, appid, "frame generation started")
+                        due[appid] = t + REALIGN_AGAIN[0]
+                    elif not on:
                         due.pop(appid, None)
+                    elif appid in due and t >= due[appid]:
+                        del due[appid]
+                        await self._run(self._realign, appid, f"{REALIGN_AGAIN[0]:g} s after the start of frame generation")
             except Exception as err:  # noqa: BLE001
                 decky.logger.error(f"realign: {err}")
 
