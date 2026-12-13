@@ -53,6 +53,8 @@ interface Status {
   engine_version: string | null;
   wrapper: string;
   deck_model: "lcd" | "oled" | null;
+  // the built-in screen's refresh rates until Steam reports them: its last report, else the Deck's ([]: not known)
+  screen_rates?: number[];
   mangohud?: boolean; // MangoHud's Vulkan layer is installed: it holds the real frames (Fixed)
   refresh: number;
   dll: string | null;
@@ -294,12 +296,6 @@ async function applyLaunchOptions(appid: string, wrapper: string, enable: boolea
 // frame limit and refresh rate are set in steam.tsx. Games with anti-cheat get a notice, nothing
 // is blocked.
 // ---------------------------------------------------------------------------------------------
-
-// The refresh rates of the Deck's built-in screen (until Steam reports the screen's own).
-function deckRates(model: "lcd" | "oled" | null | undefined): number[] {
-  const [lo, hi] = model === "oled" ? [45, 90] : [40, 60];
-  return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
-}
 
 // A box the user must not miss.
 function Warning({ tone, title, children }: { tone: "red" | "yellow"; title: string; children?: React.ReactNode }) {
@@ -779,7 +775,7 @@ function FrameGeneration({
       <PanelSectionRow>
         <ToggleField
           label="Performance"
-          description="Lighter LSFG model: much less GPU load, slightly lower quality. Recommended on the Steam Deck."
+          description="Lighter LSFG model: much less GPU load, slightly lower quality. Recommended on the Steam Deck and other handhelds."
           checked={p.performance}
           onChange={(v) => set("performance", v)}
         />
@@ -1072,7 +1068,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
   const adaptive = prof?.mode === "adaptive";
   // frames per second on screen: Adaptive its target, Fixed the limit × multiplier, Compare real frames only
   const output = fgOn && prof ? (adaptive ? prof.target : prof.limit > 0 ? (game?.compare ? prof.limit : prof.limit * prof.multiplier) : 0) : 0;
-  const rates = screenRates(deckRates(status?.deck_model));
+  const rates = screenRates(status?.screen_rates ?? []);
   // the game runs with LS Deck now: what the plugin set in Steam is shown
   const screenLive = !!live && !["no_session", "off", "error"].includes(live.state);
 
@@ -1226,8 +1222,8 @@ function Content() {
 
 export default definePlugin(() => {
   getStatus()
-    .then((s) => startSteamSync(deckRates(s.deck_model)))
-    .catch(() => startSteamSync(deckRates(null)));
+    .then((s) => startSteamSync(s.screen_rates ?? []))
+    .catch(() => startSteamSync([]));
   return {
     name: "LS Deck",
     titleView: <div className={staticClasses.Title}>LS Deck</div>,

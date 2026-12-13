@@ -16,6 +16,26 @@ const gamescopeState = callable<[], { refresh: number | null; fps_limit: number 
 const enforceGamescope = callable<[hz: number], string[]>("enforce_gamescope");
 // limit: frames per second on screen in the running game (0: no frame generation running or no limit)
 const steamTarget = callable<[appid: string], { limit: number; auto: boolean; external: boolean }>("steam_target");
+const setScreenRates = callable<[lo: number, hi: number], boolean>("set_screen_rates");
+
+// The built-in screen's refresh range as Steam reports it goes to the backend: it keeps it for the
+// defaults of games turned on later (limit, target) and knows it at the next start right away.
+// Any SteamOS handheld, not only the Deck. Sent again only when it changes.
+let screenReported = "";
+function reportScreen(s: { hzMin: number; hzMax: number } | null | undefined) {
+  if (!s || !(s.hzMin > 0) || s.hzMax < s.hzMin) return;
+  const key = `${s.hzMin}-${s.hzMax}`;
+  if (key === screenReported) return;
+  screenReported = key;
+  setScreenRates(s.hzMin, s.hzMax)
+    .then((taken) => {
+      if (!taken) screenReported = ""; // e.g. an external display: try again with a later report
+      else log(`Built-in screen: ${key} Hz`);
+    })
+    .catch(() => {
+      screenReported = "";
+    });
+}
 
 function currentApp(): { appid: string; name: string } | null {
   const app = Router.MainRunningApp;
@@ -633,6 +653,7 @@ export function startSteamSync(rates: number[]) {
   }
   fallbackRates = rates;
   perfStore(); // let Steam create its store now, so it follows Steam's reports from the start
+  reportScreen(stateFromStore());
   const api = perfApi();
   try {
     perfReg =
@@ -656,6 +677,7 @@ export function startSteamSync(rates: number[]) {
               log(`Steam reports: ${line}`);
             }
             perfState = s;
+            reportScreen(s);
             notifyPerf();
             syncSteam().catch(() => {});
           }
@@ -685,7 +707,8 @@ export function stopSteamSync() {
 }
 
 // The refresh rates of the built-in screen as Steam reports them (any SteamOS device, e.g. a
-// 120 Hz handheld), else `fallback` (the Steam Deck's, until Steam has reported).
+// 120 Hz handheld), else `fallback`: what Steam reported last time, or the Deck's own range ([] on
+// another device before Steam has ever reported: then nothing is guessed).
 export function screenRates(fallback: number[]): number[] {
   const s = perfState ?? stateFromStore();
   const lo = s?.hzMin || 0;
@@ -763,6 +786,8 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
         <SteamLimitHint output={output} rates={rates} />
       </>
     );
+  if (rates.length === 0)
+    return <Note>Waiting for Steam to report the screen's refresh rates.</Note>;
   if (hz === 0)
     return (
       <Warning tone="yellow" title={`${output} FPS on screen fit none of the refresh rates`}>
@@ -779,8 +804,8 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
   );
 }
 
-// Like Steam's own slider: only values whose frames on screen fit a refresh rate of the Deck's
-// screen (the Deck has no VRR). Not with an external display or with VRR on in Steam.
+// Like Steam's own slider: only values whose frames on screen fit a refresh rate of the built-in
+// screen (without VRR, e.g. the Deck). Not with an external display or with VRR on in Steam.
 // `screen(v)`: frames on screen for slider value v.
 export function snapToFit(v: number, prev: number, min: number, max: number, rates: number[], screen: (v: number) => number, free: boolean): number {
   if (free || v <= 0) return v;
