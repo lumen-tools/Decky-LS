@@ -53,8 +53,8 @@ interface Status {
   engine_version: string | null;
   wrapper: string;
   deck_model: "lcd" | "oled" | null;
-  // the built-in screen's refresh rates until Steam reports them: its last report, else the Deck's ([]: not known)
-  screen_rates?: number[];
+  // the display that shows the game, checked when the panel opens (rates: an external display's is the one it runs at)
+  display?: { external: boolean; rates: number[]; max_hz: number; builtin_rates: number[] };
   mangohud?: boolean; // MangoHud's Vulkan layer is installed: it holds the real frames (Fixed)
   refresh: number;
   dll: string | null;
@@ -1068,7 +1068,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
   const adaptive = prof?.mode === "adaptive";
   // frames per second on screen: Adaptive its target, Fixed the limit × multiplier, Compare real frames only
   const output = fgOn && prof ? (adaptive ? prof.target : prof.limit > 0 ? (game?.compare ? prof.limit : prof.limit * prof.multiplier) : 0) : 0;
-  const rates = screenRates(status?.screen_rates ?? []);
+  const rates = screenRates(status?.display?.rates ?? [], !!status?.display?.external);
   // the game runs with LS Deck now: what the plugin set in Steam is shown
   const screenLive = !!live && !["no_session", "off", "error"].includes(live.state);
 
@@ -1222,7 +1222,7 @@ function Content() {
 
 export default definePlugin(() => {
   getStatus()
-    .then((s) => startSteamSync(s.screen_rates ?? []))
+    .then((s) => startSteamSync(s.display?.builtin_rates ?? []))
     .catch(() => startSteamSync([]));
   return {
     name: "LS Deck",

@@ -1,6 +1,6 @@
 # LS Deck
 
-Lossless Scaling frame generation (LSFG 3.1) and scaling on the Steam Deck, as a Decky plugin, with the
+Lossless Scaling frame generation (LSFG 3.1) and scaling on SteamOS devices (Steam Deck, Legion Go S, Steam Machine …), as a Decky plugin, with the
 settings of Lossless Scaling's *Frame Generation* and *Scaling* panels and nothing else. Frame
 generation and scaling work on their own or together.
 
@@ -44,13 +44,13 @@ As in Lossless Scaling's *Frame Generation* panel:
 | Compare | off | A/B while the game runs: real frames only, still at the limit (Fixed) or up to the target (Adaptive). Off again at the next game start. |
 | Mode | Fixed | *Fixed* multiplies the frame rate; *Adaptive* generates as many frames as needed to reach a target |
 | Multiplier | ×2 | Fixed mode: ×2, ×3 or ×4 |
-| Target | 60 (LCD), 90 (OLED) | Adaptive mode: frames per second on screen |
-| Flow Scale | 100 % | resolution of the motion estimation; full resolution suits the Deck's 800p |
-| Performance | on | the lighter LSFG model, recommended on the Deck |
-| Frame Rate Limit | 30 (LCD), 45 (OLED) | Fixed mode only, not in Lossless Scaling: limits the game's real frames, see below |
+| Target | the display's highest refresh rate (e.g. 60 Deck LCD, 90 Deck OLED, 120 on a 120 Hz screen) | Adaptive mode: frames per second on screen |
+| Flow Scale | 100 % | resolution of the motion estimation; full resolution |
+| Performance | on | the lighter LSFG model, recommended on handhelds |
+| Frame Rate Limit | refresh rate ÷ multiplier (e.g. 30 Deck LCD, 45 Deck OLED, 60 at 120 Hz) | Fixed mode only, not in Lossless Scaling: limits the game's real frames, see below |
 
-**Frame Rate Limit:** in *Fixed* mode the plugin holds the game's real frames: on the Deck's screen (no VRR)
-real frames × multiplier should match the refresh rate (30 × 2 = 60 on the LCD, 45 × 2 = 90 on the OLED).
+**Frame Rate Limit:** in *Fixed* mode the plugin holds the game's real frames: on a screen without VRR
+real frames × multiplier should match the refresh rate (30 × 2 = 60 on the Deck LCD, 45 × 2 = 90 on the Deck OLED).
 More real frames than that only pile up in front of the screen and add latency. *Adaptive* lets the game run
 free below the target and fills in frames up to it, as Lossless Scaling does; a game that runs faster is held
 at the target, so frames cannot pile up.
@@ -68,7 +68,7 @@ frame limit counts the frames on screen, generated ones included, so it would cu
 against the plugin's limit. While frames are generated, the plugin turns on *Disable Frame Limit* (… →
 Performance) and sets the refresh rate that fits the frames on screen: real frames × multiplier in Fixed
 (e.g. 60 Hz for 30 × 2 = 60 FPS), the target in Adaptive, the real frames in Compare. It works on the built-in
-screen of the Deck or another SteamOS handheld; when the game ends, Steam's settings go back to what they were.
+screen of the device; when the game ends, Steam's settings go back to what they were.
 The Base FPS and Target sliders only offer values that fit the screen, like Steam's own slider. With VRR on in
 Steam, only Steam's frame limit is turned off; external displays are left alone (a box names the rates that
 fit). Same code as Decky Mango Limiter.
@@ -104,7 +104,7 @@ live. Set Steam's *Game Resolution* (game properties) to the screen's maximum. I
 scales instead and the status says so.
 
 Everything else Lossless Scaling offers (capture, cursor, cropping, render and GPU options) has no meaning
-on the Deck or is set automatically.
+on SteamOS or is set automatically.
 
 ## Recommended settings
 
@@ -112,7 +112,7 @@ It depends on your screen:
 
 | Your screen | What to set |
 |---|---|
-| **No VRR** (Steam Deck) | Nothing else. The plugin sets the refresh rate that fits (e.g. 60 Hz for 30 → 60 FPS), and the sliders only offer frame rates that fit the screen. |
+| **No VRR** (e.g. Steam Deck) | Nothing else. The plugin sets the refresh rate that fits (e.g. 60 Hz for 30 → 60 FPS), and the sliders only offer frame rates that fit the screen. |
 | **VRR on** (e.g. ROG Ally, Legion Go, an external VRR monitor) | Turn on VRR in Steam (… → Performance). Any limit works; keep the frames on screen below the screen's highest refresh rate. |
 | **VRR off on purpose** (V-Sync instead) | As on the Deck: the frames on screen must fit the refresh rate exactly (e.g. 60 FPS at 120 Hz, 120 FPS at 240 Hz). On the built-in screen the plugin sets the refresh rate; on an external display set it yourself in Steam, the plugin shows which ones fit. |
 
