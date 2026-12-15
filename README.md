@@ -147,7 +147,7 @@ Games that run inside a Flatpak app (RetroDECK, Heroic, …) only get MangoHud f
 version per Flatpak runtime (24.08, 25.08, …), and Flatpak does not install it with the apps. The plugin takes care
 of it automatically: when it starts, it installs or updates MangoHud for every runtime version your Flatpak apps use and
 removes versions nothing uses any more. If no Flatpak app needs MangoHud, the newest version stays installed
-for apps installed later and the others are removed. Nothing else is touched. **Check now** (in the panel, under *MangoHud for Flatpak
+for apps installed later and the others are removed. All of this happens in your own Flatpak installation (`--user`), which the plugin may change without a password; Flatpak apps installed system-wide use it too. MangoHud versions installed system-wide are left as they are. Nothing else is touched. **Check now** (in the panel, under *MangoHud for Flatpak
 apps*) does the same at once and shows below what it did. Decky Mango Limiter, LS Deck and Decky Smooth Frames all do
 this; one check is enough for all of them.
 
@@ -155,9 +155,10 @@ By hand, in the desktop mode's terminal:
 
 ```
 need=$(flatpak list --runtime --columns=application,branch | awk '$1=="org.freedesktop.Platform.GL.default"{sub(/-?extra$/,"",$2); print $2}' | sort -u)
-have=$(flatpak list --runtime --columns=application,branch | awk '$1=="org.freedesktop.Platform.VulkanLayer.MangoHud"{print $2}' | sort -u)
-for v in $need; do flatpak remote-info flathub org.freedesktop.Platform.VulkanLayer.MangoHud//$v >/dev/null 2>&1 && flatpak install -y --or-update flathub org.freedesktop.Platform.VulkanLayer.MangoHud//$v; done
-for v in $have; do echo "$need" | grep -qx "$v" || flatpak uninstall -y org.freedesktop.Platform.VulkanLayer.MangoHud//$v; done
+have=$(flatpak list --user --runtime --columns=application,branch | awk '$1=="org.freedesktop.Platform.VulkanLayer.MangoHud"{print $2}' | sort -u)
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+for v in $need; do flatpak remote-info --user flathub org.freedesktop.Platform.VulkanLayer.MangoHud//$v >/dev/null 2>&1 && flatpak install --user -y --or-update flathub org.freedesktop.Platform.VulkanLayer.MangoHud//$v; done
+for v in $have; do echo "$need" | grep -qx "$v" || flatpak uninstall --user -y org.freedesktop.Platform.VulkanLayer.MangoHud//$v; done
 ```
 
 In Flatpak apps this covers MangoHud's limit of the real frames; whether frame generation reaches into a Flatpak has not been tested.

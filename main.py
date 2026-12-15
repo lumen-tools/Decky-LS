@@ -343,7 +343,11 @@ def installed_games():
 # version the installed Flatpaks use (the versions of their graphics drivers,
 # org.freedesktop.Platform.GL.default, "-extra" variants included) MangoHud is installed or updated;
 # MangoHud versions no Flatpak uses any more are removed. Without any Flatpak app needing it, the newest
-# version on Flathub is kept installed and all others are removed. Nothing else is touched.
+# version on Flathub is kept installed and all others are removed. Everything happens in the user's own
+# Flatpak installation (~/.local/share/flatpak, "--user"): the plugin may change that without a password,
+# a system-wide installation needs one (in Game Mode nobody can give it: "Deploy not allowed for user").
+# Flatpak apps installed system-wide (RetroDECK ...) load extensions from the user's installation too.
+# MangoHud versions installed system-wide are left as they are. Nothing else is touched.
 # Same block in all lumen-tools Decky plugins (Mango Limiter, LS Deck, Smooth Frames).
 import fcntl as _fp_fcntl
 
@@ -351,6 +355,7 @@ FLATPAK_MANGOHUD = "org.freedesktop.Platform.VulkanLayer.MangoHud"
 FLATPAK_STATE_FILE = os.path.join(SHARED_DIR, "mangohud-flatpak.json")
 FLATPAK_LOCK_FILE = os.path.join(SHARED_DIR, "mangohud-flatpak.lock")
 FLATPAK_RECENT = 30 * 60  # seconds: another plugin's automatic check this recent is not repeated
+FLATPAK_FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"  # added to the user's installation if missing
 
 
 def _flatpak_exe():
@@ -358,10 +363,18 @@ def _flatpak_exe():
 
 
 def _flatpak(*args, timeout=900):
-    """(exit code, output) of a flatpak command. Decky's own libraries are kept out of it."""
+    """(exit code, output) of a flatpak command. Decky's own libraries are kept out of it. Always as the
+    user (also when Decky runs the backend as root), so "--user" means the user's own installation."""
     env = dict(os.environ, LC_ALL="C", LANG="C", LD_LIBRARY_PATH="")
+    as_user = {}
+    if os.geteuid() == 0:
+        st = os.stat(decky.DECKY_USER_HOME)
+        as_user = {"user": st.st_uid, "group": st.st_gid}
+        env["HOME"] = decky.DECKY_USER_HOME
+        env.pop("XDG_DATA_HOME", None)
     try:
-        r = subprocess.run([_flatpak_exe(), *args], capture_output=True, text=True, timeout=timeout, env=env)
+        r = subprocess.run([_flatpak_exe(), *args], capture_output=True, text=True, timeout=timeout, env=env,
+                           **as_user)
         return r.returncode, (r.stdout + "\n" + r.stderr).strip()
     except (OSError, subprocess.TimeoutExpired) as err:
         return -1, str(err)
@@ -398,32 +411,46 @@ def _offline(out):
 
 
 def _flatpak_commit(ref):
-    rc, out = _flatpak("info", "--show-commit", ref, timeout=60)
+    rc, out = _flatpak("info", "--user", "--show-commit", ref, timeout=60)
     return out.strip() if rc == 0 else ""
+
+
+def _flatpak_user_flathub():
+    """Makes sure the user's installation knows Flathub. None when it does, else the error output."""
+    rc, out = _flatpak("remotes", "--user", "--columns=name", timeout=60)
+    if rc == 0 and "flathub" in out.split():
+        return None
+    rc, out = _flatpak("remote-add", "--user", "--if-not-exists", "flathub", FLATPAK_FLATHUB, timeout=300)
+    return None if rc == 0 else (out or str(rc))
 
 
 def _flatpak_mangohud_run():
     """Installs, updates and removes MangoHud for Flatpak apps. {"state", "text"} for the panel."""
     if not _flatpak_exe():
         return {"state": "ok", "text": "Flatpak is not installed on this device: nothing to do."}
-    rc, out = _flatpak("list", "--runtime", "--columns=application,branch", timeout=120)
+    rc, out = _flatpak("list", "--runtime", "--columns=application,branch,installation", timeout=120)
     if rc != 0:
         return {"state": "error", "text": f"Flatpak could not list what is installed: {out.splitlines()[-1] if out else rc}"}
-    need, have = set(), set()
+    need, have = set(), set()  # have: MangoHud versions in the user's installation (the only ones changed)
     for line in out.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
         if parts[0] == "org.freedesktop.Platform.GL.default":
-            need.add(re.sub(r"-?extra$", "", parts[1]))
-        elif parts[0] == FLATPAK_MANGOHUD:
+            need.add(re.sub(r"-?extra$", "", parts[1]))  # apps of either installation
+        elif parts[0] == FLATPAK_MANGOHUD and len(parts) >= 3 and parts[2] == "user":
             have.add(parts[1])
     need.discard("")
+    err = _flatpak_user_flathub()
+    if err:
+        return {"state": "offline" if _offline(err) else "error",
+                "text": "Flathub could not be set up for the user: nothing changed. "
+                        + ("Try again later." if _offline(err) else err.splitlines()[-1])}
     newest_only = False
     if not need:
         # No Flatpak app needs MangoHud right now: the newest version on Flathub is kept installed
         # (ready for a Flatpak app installed later, also after this plugin is removed), all others go.
-        rc, out = _flatpak("remote-ls", "flathub", "--runtime", "--columns=application,branch", timeout=300)
+        rc, out = _flatpak("remote-ls", "--user", "flathub", "--runtime", "--columns=application,branch", timeout=300)
         if rc != 0:
             return {"state": "offline" if _offline(out) else "error",
                     "text": "Flathub could not be reached: nothing changed. Try again later."}
@@ -436,7 +463,7 @@ def _flatpak_mangohud_run():
     offline = False
     for v in sorted(need):
         ref = f"{FLATPAK_MANGOHUD}//{v}"
-        rc, out = _flatpak("remote-info", "flathub", ref, timeout=120)
+        rc, out = _flatpak("remote-info", "--user", "flathub", ref, timeout=120)
         if rc != 0:
             if _offline(out):
                 offline = True
@@ -444,7 +471,7 @@ def _flatpak_mangohud_run():
                 none.append(v)  # Flathub has no MangoHud for this runtime version
             continue
         before = _flatpak_commit(ref) if v in have else ""
-        rc, out = _flatpak("install", "-y", "--noninteractive", "--or-update", "flathub", ref)
+        rc, out = _flatpak("install", "--user", "-y", "--noninteractive", "--or-update", "flathub", ref)
         if rc != 0:
             if _offline(out):
                 offline = True
@@ -458,7 +485,7 @@ def _flatpak_mangohud_run():
         else:
             current.append(v)
     for v in sorted(have - need):
-        rc, out = _flatpak("uninstall", "-y", "--noninteractive", f"{FLATPAK_MANGOHUD}//{v}")
+        rc, out = _flatpak("uninstall", "--user", "-y", "--noninteractive", f"{FLATPAK_MANGOHUD}//{v}")
         if rc == 0:
             removed.append(v)
         else:
@@ -481,7 +508,7 @@ def _flatpak_mangohud_run():
     if offline:
         parts.append("Flathub could not be reached: try again later.")
     if failed:
-        parts.append("Could not change: " + "; ".join(failed) + ". Flatpak may need permission: see the README.")
+        parts.append("Could not change: " + "; ".join(failed) + ".")
     state = "error" if failed else "offline" if offline else "changed" if (installed or updated or removed) else "ok"
     return {"state": state, "text": " ".join(parts) or "Nothing had to be done."}
 
