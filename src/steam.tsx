@@ -228,6 +228,20 @@ function buildUpdate(gameId: string, hz: number): string | null {
   return btoa(String.fromCharCode(...bin));
 }
 
+// The built-in screen's refresh rates: the ones gamescope can really switch it to (the backend reads
+// gamescope's list for the panel), within the range Steam reports. Steam's report is only a range,
+// the screen may have gaps: the Legion Go S has 52-70 and 102-120 Hz. A rate in a gap (80 Hz)
+// left the screen at its lowest one (52 Hz).
+function builtinRates(s: { hzMin: number; hzMax: number } | null | undefined, listed: number[]): number[] {
+  const lo = s?.hzMin || 0;
+  const hi = s?.hzMax || 0;
+  const steam = lo > 0 && hi >= lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : [];
+  if (listed.length === 0) return steam;
+  if (steam.length === 0) return listed;
+  const inside = listed.filter((r) => r >= lo && r <= hi);
+  return inside.length > 0 ? inside : listed;
+}
+
 let perfState: PerfState | null = null;
 const perfListeners = new Set<() => void>();
 let perfReg: { unregister?: () => void } | null = null;
@@ -331,7 +345,8 @@ function steamDefaultsInGame(appid: string, external: boolean) {
   if (!perfState || !isRunningGame(perfState.currentGameId, appid)) perfState = stateFromStore() ?? perfState;
   const s = perfState;
   if (!s || !isRunningGame(s.currentGameId, appid) || !isOwnProfile(s)) return;
-  const max = s.hzMax;
+  const all = builtinRates(s, fallbackRates);
+  const max = all.length > 0 ? all[all.length - 1] : s.hzMax;
   if (max <= 0) return;
   const store = perfStore();
   if (!store || typeof store.SetFPSLimitEnabled !== "function") return;
@@ -431,9 +446,7 @@ export async function syncSteam() {
     return;
   }
   if (!perfState) perfState = stateFromStore();
-  const lo = perfState?.hzMin || 0;
-  const hi = perfState?.hzMax || 0;
-  const rates = lo > 0 && hi >= lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : fallbackRates;
+  const rates = builtinRates(perfState, fallbackRates);
   // Without VRR: the highest refresh rate the frames on screen fit (even pacing). With VRR the screen
   // follows the frame rate up to its refresh rate, so it stays at the highest one (built-in screen).
   // Left alone, Steam kept its last value there, also its lowest (seen on a Legion Go S: 48 Hz with
@@ -699,10 +712,7 @@ export function stopSteamSync() {
 // display (dock, TV, Steam Machine) always the backend's: the refresh rate it runs at now.
 export function screenRates(fallback: number[], external = false): number[] {
   if (external && fallback.length > 0) return fallback;
-  const s = perfState ?? stateFromStore();
-  const lo = s?.hzMin || 0;
-  const hi = s?.hzMax || 0;
-  return lo > 0 && hi >= lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : fallback;
+  return builtinRates(perfState ?? stateFromStore(), fallback);
 }
 
 export function useSteamNote(): { note: string; problem: string; vrr: boolean } {

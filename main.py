@@ -670,16 +670,97 @@ def _connector_rates(name):
         return None
 
 
+# The refresh rates gamescope can really switch the built-in screen to (without VRR). gamescope's own
+# display configs list them per panel, and Steam's refresh rate slider gets the same list from
+# gamescope. They need not be a range: the Legion Go S LCD has 52-70 and 102-120 Hz, nothing in
+# between (gamescope scripts/00-gamescope/displays/lenovo.legiongos.lcd.lua). A rate outside the list
+# (e.g. 80 Hz) left gamescope at the lowest one (52 Hz). Read from the same files gamescope reads,
+# matched to the panel by its EDID like gamescope does (vendor, model, product, data string).
+GAMESCOPE_SCRIPT_DIRS = ("/usr/share/gamescope", "/etc/gamescope",
+                         os.path.join(decky.DECKY_USER_HOME, ".config", "gamescope"))
+
+
+def _edid_identity(edid: bytes) -> dict:
+    v = edid[8] << 8 | edid[9]
+    ident = {"vendor": "".join(chr(((v >> s) & 0x1F) + 64) for s in (10, 5, 0)),
+             "product": edid[10] | edid[11] << 8, "model": "", "data_string": ""}
+    for off in (54, 72, 90, 108):
+        d = edid[off:off + 18]
+        if len(d) == 18 and d[0] == 0 and d[1] == 0 and d[3] in (0xFC, 0xFE):
+            text = d[5:18].split(b"\n")[0].decode("ascii", "replace").strip()
+            ident["model" if d[3] == 0xFC else "data_string"] = text
+    return ident
+
+
+def _lua_fields(text: str, key: str) -> dict:
+    out = {}
+    for m in re.finditer(key + r'\s*(?:==|=)\s*(?:"([^"]*)"|(0[xX][0-9A-Fa-f]+|\d+))', text):
+        out[m.group(1)] = m.group(2) if m.group(2) is not None else int(m.group(3), 0)
+    return out
+
+
+def _lua_displays(text: str):
+    """(refresh rates, [panel match fields]) of each known display in a gamescope config file."""
+    text = re.sub(r"--[^\n]*", "", text)  # comments
+    tables = {m.group(1): [int(x) for x in re.findall(r"\d+", m.group(2))]
+              for m in re.finditer(r"local\s+(\w+)\s*=\s*\{([\d\s,]*)\}", text)}
+    for block in re.split(r"known_displays\.\w+\s*=", text)[1:]:
+        m = re.search(r"dynamic_refresh_rates\s*=\s*(?:\{([\d\s,]*)\}|(\w+))", block)
+        if not m:
+            continue
+        rates = [int(x) for x in re.findall(r"\d+", m.group(1))] if m.group(1) is not None else tables.get(m.group(2))
+        if not rates:
+            continue
+        matches = [_lua_fields(e.group(1), r"\b(vendor|model|product|data_string)")
+                   for e in re.finditer(r"\{([^{}]*\bvendor\s*=[^{}]*)\}", block)]
+        matches += [_lua_fields(e.group(0), r"display\.(vendor|model|product|data_string)")
+                    for e in re.finditer(r"display\.vendor\s*==[^\n]*", block)]
+        yield sorted(set(rates)), [f for f in matches if f]
+
+
+def gamescope_rates(edid: bytes) -> list:
+    """The refresh rates gamescope lists for this panel ([]: none listed). Later files win, as in
+    gamescope (alphabetical order, /etc and the user's config after /usr/share)."""
+    if len(edid) < 128:
+        return []
+    ident = _edid_identity(edid)
+    found = []
+    for base in GAMESCOPE_SCRIPT_DIRS:
+        files = []
+        for root, _dirs, names in os.walk(base):
+            files += [os.path.join(root, n) for n in names if n.endswith(".lua")]
+        for path in sorted(files):
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError:
+                continue
+            for rates, matches in _lua_displays(text):
+                if any(all(ident.get(k) == v for k, v in m.items()) for m in matches):
+                    found = [r for r in rates if 10 <= r <= 1000]
+    return found
+
+
 def builtin_rates() -> list:
-    """The built-in screen's refresh rates ([] without one, e.g. a Steam Machine, or unreadable)."""
+    """The built-in screen's refresh rates ([] without one, e.g. a Steam Machine, or unreadable):
+    the ones gamescope lists for the panel, else the range in its EDID (the Deck: its known range)."""
     if DECK_RATES:
         lo, hi = DECK_RATES
         return list(range(lo, hi + 1))
     for name, external in _connectors():
-        if not external:
-            r = _connector_rates(name)
-            if r:
-                return list(range(r[0], r[1] + 1))
+        if external:
+            continue
+        try:
+            with open(os.path.join(DRM_DIR, name, "edid"), "rb") as fh:
+                edid = fh.read()
+        except OSError:
+            continue
+        listed = gamescope_rates(edid)
+        if listed:
+            return listed
+        r = _edid_rates(edid)
+        if r:
+            return list(range(r[0], r[1] + 1))
     return []
 
 
