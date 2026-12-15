@@ -1737,6 +1737,20 @@ class Plugin:
             return
         limit = mangohud_limit(g)
         method = sanitize_profile(g["profile"])["limit_method"]
+        # Only where the screen can hold the game: without VRR and with the screen running at exactly
+        # the frames on screen (the Deck: 30 x 2 at 60 Hz). With VRR there is no refresh to lock
+        # onto, and a screen running faster (Legion Go S: 30 x 2 at 120 Hz) lets the game run free
+        # for that moment: seen in MAKO's log as 38-47 real frames instead of 30 and an uneven graph
+        # for about 4 s after every start and every Steam menu.
+        screen_fps = self._screen_fps(appid)
+        if _xprop_root("GAMESCOPE_VRR_FEEDBACK") == 1:
+            decky.logger.info(f"game {appid}: real frames not realigned, {why}: VRR in use")
+            return
+        hz = _xprop_root("GAMESCOPE_DISPLAY_REFRESH_RATE_FEEDBACK") or 0
+        if not hz or not screen_fps or abs(hz - screen_fps) > 1:
+            decky.logger.info(f"game {appid}: real frames not realigned, {why}: screen {hz or '?'} Hz, "
+                              f"{screen_fps} FPS on screen (only when they are equal)")
+            return
         path = mangohud_conf_path(appid)
         write_in_place(path, mangohud_conf_text(0, method))
         time.sleep(REALIGN_SECONDS)

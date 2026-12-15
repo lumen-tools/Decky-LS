@@ -33,8 +33,14 @@ export function fits(fps: number, hz: number): boolean {
   return r >= 1 && r <= 12 && Math.abs(n - r) / r < 0.005;
 }
 
-// The highest refresh rate the fps fit (each frame waits least for the next refresh), or 0.
+// The refresh rate for these frames on screen without VRR (0: none fits). The one equal to them when
+// the screen has it (owner's decision, 15.12.: e.g. 60 Hz for 60 FPS, not 120): MangoHud's limiter
+// keeps its own clock, and only at the same rate can the real frames be locked onto the screen's
+// refreshes (at twice the rate they drift against them now and then: an uneven graph). Else the
+// highest rate the frames fit (each frame waits least for the next refresh).
 export function fittingRefresh(fps: number, rates: number[]): number {
+  const same = rates.find((hz) => Math.abs(hz - fps) < 0.5);
+  if (same) return same;
   return rates.filter((hz) => fits(fps, hz)).reduce((a, b) => Math.max(a, b), 0);
 }
 
@@ -228,18 +234,28 @@ function buildUpdate(gameId: string, hz: number): string | null {
   return btoa(String.fromCharCode(...bin));
 }
 
+// The rates gamescope really sets when asked for them. Steam's refresh rate and gamescopectl
+// debug_set_fps_limit both hand gamescope an "app refresh cycle", and gamescope then takes the
+// highest rate of the panel that is a multiple of it (_update_app_target_refresh_cycle in
+// steamcompmgr.cpp). Asked for 60 Hz, a screen that also has 120 Hz runs at 120 (seen on the
+// Legion Go S: 60 asked, gamescope reported 120). So a rate with a multiple in the list can't be set.
+function settableRates(rates: number[]): number[] {
+  return rates.filter((r) => !rates.some((x) => x > r && x % r === 0));
+}
+
 // The built-in screen's refresh rates: the ones gamescope can really switch it to (the backend reads
-// gamescope's list for the panel), within the range Steam reports. Steam's report is only a range,
-// the screen may have gaps: the Legion Go S has 52-70 and 102-120 Hz. A rate in a gap (80 Hz)
-// left the screen at its lowest one (52 Hz).
+// gamescope's list for the panel), within the range Steam reports, without the ones gamescope
+// turns into a multiple (settableRates). Steam's report is only a range, the screen may have gaps:
+// the Legion Go S has 52-70 and 102-120 Hz. A rate in a gap (80 Hz) left the screen at its lowest one
+// (52 Hz).
 function builtinRates(s: { hzMin: number; hzMax: number } | null | undefined, listed: number[]): number[] {
   const lo = s?.hzMin || 0;
   const hi = s?.hzMax || 0;
   const steam = lo > 0 && hi >= lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : [];
-  if (listed.length === 0) return steam;
-  if (steam.length === 0) return listed;
+  if (listed.length === 0) return settableRates(steam);
+  if (steam.length === 0) return settableRates(listed);
   const inside = listed.filter((r) => r >= lo && r <= hi);
-  return inside.length > 0 ? inside : listed;
+  return settableRates(inside.length > 0 ? inside : listed);
 }
 
 let perfState: PerfState | null = null;

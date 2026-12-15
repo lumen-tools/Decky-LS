@@ -140,7 +140,7 @@ index 39c5faf..ba9e888 100644
      wl_argument args[2]{{.u = found->second->server}, {.u = found->second->window}};
      impl->marshal(content->second->proxy, 1, nullptr, 1, 0, args);
 diff --git a/engine/mako-render/src/presentation_policy.hpp b/engine/mako-render/src/presentation_policy.hpp
-index 8e2c0e7..e0e6bee 100644
+index 8e2c0e7..e6d6efa 100644
 --- a/engine/mako-render/src/presentation_policy.hpp
 +++ b/engine/mako-render/src/presentation_policy.hpp
 @@ -3,6 +3,8 @@
@@ -201,8 +201,18 @@ index 8e2c0e7..e0e6bee 100644
          double activeFramesPerSecond{0.0};
          std::optional<TimePoint> nextFrameAt;
          double outputFramesPerSecond{0.0};
+@@ -2219,6 +2241,9 @@ namespace mako::layer {
+ 
+         [[nodiscard]] bool engaged() const { return this->baseline.has_value(); }
+ 
++        /// The measured source interval while spacing is engaged.
++        [[nodiscard]] std::optional<Clock::duration> baselineInterval() const { return this->baseline; }
++
+         void reset() { *this = SourceIntervalOutputSpacing{}; }
+ 
+     private:
 diff --git a/engine/mako-render/src/profile_update.hpp b/engine/mako-render/src/profile_update.hpp
-index d0bbfd8..a1df688 100644
+index d0bbfd8..48031a1 100644
 --- a/engine/mako-render/src/profile_update.hpp
 +++ b/engine/mako-render/src/profile_update.hpp
 @@ -515,9 +515,12 @@ namespace mako::layer {
@@ -220,6 +230,48 @@ index d0bbfd8..a1df688 100644
          if (!effectiveFrameGenerationEnabled(profile, gamescopeRefreshHz))
              return static_cast<double>(profile.base_fps_cap);
          if (profile.adaptive && profile.adaptive_auto_base_fps_cap) {
+@@ -639,6 +642,41 @@ namespace mako::layer {
+             effectiveFrameGenerationEnabled(profile, gamescopeRefreshHz);
+     }
+ 
++    /// LS Deck: stock Gamescope gives MAKO no output clock either when its
++    /// WSI display timing is not in use (Xwayland surfaces), so ordered FIFO
++    /// shows a generated batch on consecutive refreshes there as well. A
++    /// screen at exactly the output rate spaces the batch by itself (Steam
++    /// Deck LCD, 60 Hz for 30 x 2), but at a multiple of it (120 Hz) or with
++    /// VRR the outputs arrive in pairs: 8.3 and 25 ms at 120 Hz. Spread the
++    /// batch across the measured source interval there too; whether the
++    /// screen already paces it is decided per batch (screenPacesOutputs).
++    [[nodiscard]] inline bool gamescopeSourceIntervalSpacingApplies(
++            const ls::GameConf& profile, const bool orderedFifoTransport,
++            const bool gamescopeSignal,
++            const std::optional<uint32_t> gamescopeRefreshHz,
++            const bool compositorOutputTiming) {
++        return orderedFifoTransport && gamescopeSignal &&
++            !compositorOutputTiming && !dynamicCadenceRecoveryEnabled(profile) &&
++            effectiveFrameGenerationEnabled(profile, gamescopeRefreshHz);
++    }
++
++    /// LS Deck: true when a fixed-refresh screen runs at the batch's output
++    /// rate, so FIFO already shows one output per refresh and spacing would
++    /// only add a wait (the Steam Deck stays as it was).
++    [[nodiscard]] inline bool screenPacesOutputs(
++            const std::optional<std::chrono::steady_clock::duration> sourceInterval,
++            const size_t outputs,
++            const std::optional<uint32_t> gamescopeRefreshHz,
++            const bool variableRefresh) {
++        if (variableRefresh || !gamescopeRefreshHz || *gamescopeRefreshHz == 0 ||
++                !sourceInterval || sourceInterval->count() <= 0 || outputs == 0)
++            return false;
++        const double outputHz = static_cast<double>(outputs) /
++            std::chrono::duration<double>(*sourceInterval).count();
++        const double refreshHz = static_cast<double>(*gamescopeRefreshHz);
++        return outputHz > refreshHz * 0.98 && outputHz < refreshHz * 1.02;
++    }
++
+     /// A proven Steady 2x cadence keeps its established FIFO handoff. Under
+     /// VRR, Steady may request a validated higher full batch, while Fractional
+     /// may hand off only an already accepted constant integer cadence with no
 diff --git a/engine/mako-render/src/shaders/ffx_a.h b/engine/mako-render/src/shaders/ffx_a.h
 new file mode 100644
 index 0000000..80fcd43
@@ -5011,7 +5063,7 @@ index 0000000..cdc1a67
 +
 +}  // namespace steadyframe
 diff --git a/engine/mako-render/src/swapchain/present.cpp b/engine/mako-render/src/swapchain/present.cpp
-index 0bc933a..3fd24c6 100644
+index 0bc933a..0752bb0 100644
 --- a/engine/mako-render/src/swapchain/present.cpp
 +++ b/engine/mako-render/src/swapchain/present.cpp
 @@ -72,7 +72,9 @@ namespace {
@@ -5043,6 +5095,53 @@ index 0bc933a..3fd24c6 100644
          }
      } sourceCapCompletion{sourceDeadlinePreparation
          ? std::optional{limiterDeadline} : std::nullopt};
+@@ -498,6 +500,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+             ? std::optional{limiterDeadline} : std::nullopt,
+     };
+     this->recordPresentCadence(cadenceNow);
++    const bool orderedFifoTransport = this->privateOrderedTransport &&
++        !hasPresentTiming(lowerNextChain) &&
++        this->info.presentMode == VK_PRESENT_MODE_FIFO_KHR &&
++        !this->info.gamescopeScalingSurface;
++    const bool gamescopeSignal = this->info.gamescopeSession ||
++        this->gamescopeRefreshHz.has_value();
+     // Observe every real present, including native ones, so the spacing
+     // baseline and its slowdown guard see the application's own cadence.
+     logSourceIntervalSpacing(this->diagnosticsState.contextId,
+@@ -505,12 +513,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+         this->sourceIntervalSpacing.observe(cadenceNow,
+             !sourceDeadlinePreparation && !this->steamMenuSuspended &&
+             !this->recoveryState.orderedAcquireRecovery.active() &&
+-            sourceIntervalSpacingApplies(this->profile,
+-                this->privateOrderedTransport && !hasPresentTiming(lowerNextChain) &&
+-                    this->info.presentMode == VK_PRESENT_MODE_FIFO_KHR &&
+-                    !this->info.gamescopeScalingSurface,
++            (sourceIntervalSpacingApplies(this->profile, orderedFifoTransport,
+                 this->info.gamescopeSession, this->gamescopeRefreshHz,
+-                compositorOutputTiming)));
++                compositorOutputTiming) ||
++             gamescopeSourceIntervalSpacingApplies(this->profile, orderedFifoTransport,
++                gamescopeSignal, this->gamescopeRefreshHz,
++                compositorOutputTiming))));
+ 
+     if (std::exchange(this->replacementWsiPrimePending, false)) {
+         if (presentDiagnosticsEnabled()) {
+@@ -912,8 +920,13 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+         // timestamps its plan already spaced across this source interval.
+         if (!plan.historyWarmupActive && plan.scheduledGeneratedFrames.size() ==
+                 plan.requestedGeneratedFrames.size()) {
+-            invocation.pacedOutputs = this->sourceIntervalSpacing.schedule(
+-                DiagnosticsClock::now(), plan.scheduledGeneratedFrames.size() + 1);
++            const size_t outputs = plan.scheduledGeneratedFrames.size() + 1;
++            if (!(this->info.gamescopeSession || this->gamescopeRefreshHz) ||
++                    !screenPacesOutputs(this->sourceIntervalSpacing.baselineInterval(),
++                        outputs, this->gamescopeRefreshHz,
++                        this->gamescopePresentationFeedback.variableRefreshRequested()))
++                invocation.pacedOutputs = this->sourceIntervalSpacing.schedule(
++                    DiagnosticsClock::now(), outputs);
+             if (invocation.pacedOutputs)
+                 invocation.originalPresentDeadline = invocation.pacedOutputs->at(
+                     invocation.pacedOutputs->count - 1);
 diff --git a/engine/mako-render/src/swapchain/profile.cpp b/engine/mako-render/src/swapchain/profile.cpp
 index 0ce6ce0..d6decf1 100644
 --- a/engine/mako-render/src/swapchain/profile.cpp
