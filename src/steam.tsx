@@ -439,8 +439,10 @@ export async function syncSteam() {
   // Left alone, Steam kept its last value there, also its lowest (seen on a Legion Go S: 48 Hz with
   // VRR on); Steam also hands gamescope its frame limit value as the refresh cycle while its limit
   // is off. An external display's refresh rate is never changed.
-  const vrrMax = rates.length > 0 ? rates[rates.length - 1] : 0;
-  const hz = perfState?.vrr ? (t.external ? 0 : vrrMax) : fittingRefresh(t.limit, rates);
+  // Frames that fit no refresh rate (e.g. more than the screen shows): the highest one too. Before,
+  // the plugin then set nothing and Steam kept its last value, also its lowest (Legion Go S, 48 Hz).
+  const maxHz = rates.length > 0 ? rates[rates.length - 1] : 0;
+  const hz = t.external ? 0 : perfState?.vrr ? maxHz : fittingRefresh(t.limit, rates) || maxHz;
   // A game started (or another one)
   if (session && session.appid !== app.appid) restoreSteam();
   session ??= { appid: app.appid };
@@ -601,6 +603,10 @@ function fitClientSettings(hz: number): string[] {
     done.push("Disable Frame Limit on");
   if (hz > 0 && c.gamescope_display_refresh_rate !== hz && write("gamescope_display_refresh_rate", hz))
     done.push(`Refresh Rate ${c.gamescope_display_refresh_rate} -> ${hz}`);
+  // Steam also hands this one to gamescope; a low value left there pulled the screen down
+  if (hz > 0 && c.gamescope_app_target_framerate !== undefined && c.gamescope_app_target_framerate !== hz &&
+      write("gamescope_app_target_framerate", hz))
+    done.push(`Frame rate target ${c.gamescope_app_target_framerate} -> ${hz}`);
   return done;
 }
 
@@ -777,7 +783,7 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
     return (
       <Warning tone="yellow" title={`${output} FPS on screen fit none of the refresh rates`}>
         Without VRR, frames only look even when the refresh rate is a multiple of the frame rate. Choose another
-        limit. Steam's frame limit is turned off.
+        limit. Steam's frame limit is turned off and the screen stays at its highest refresh rate.
       </Warning>
     );
   return (
