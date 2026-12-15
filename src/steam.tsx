@@ -346,14 +346,14 @@ function steamDefaultsInGame(appid: string, external: boolean) {
     };
     fit("gamescope_disable_framelimit", false);
     fit("gamescope_app_target_framerate", max);
-    if (!s.vrr) fit("gamescope_display_refresh_rate", max);
+    fit("gamescope_display_refresh_rate", max); // also with VRR: the highest
   }
   try {
     if (typeof store.SetFPSLimit === "function" && s.fpsLimit !== max) {
       store.SetFPSLimit(false, max);
       done.push(`frame limit ${s.fpsLimit} -> ${max}`);
     }
-    if (!s.vrr && typeof store.SetDisplayRefreshRateManualHz === "function" && s.hz > 0 && s.hz !== max) {
+    if (typeof store.SetDisplayRefreshRateManualHz === "function" && s.hz > 0 && s.hz !== max) {
       store.SetDisplayRefreshRateManualHz(false, max);
       done.push(`refresh rate ${s.hz} -> ${max} Hz`);
     }
@@ -365,7 +365,7 @@ function steamDefaultsInGame(appid: string, external: boolean) {
     log(`Steam's defaults in the game's profile failed: ${e}`);
     return;
   }
-  if (!s.vrr) enforceGamescope(max).catch(() => {});
+  enforceGamescope(max).catch(() => {});
   setTouched(appid, false);
   log(`Game ${appid} runs without the plugin: Steam's defaults in its own profile (${max} Hz): ${done.join(", ") || "already set"}`);
 }
@@ -434,8 +434,13 @@ export async function syncSteam() {
   const lo = perfState?.hzMin || 0;
   const hi = perfState?.hzMax || 0;
   const rates = lo > 0 && hi >= lo ? Array.from({ length: hi - lo + 1 }, (_, i) => lo + i) : fallbackRates;
-  // with VRR the screen follows the frame rate: no refresh rate to set
-  const hz = perfState?.vrr ? 0 : fittingRefresh(t.limit, rates);
+  // Without VRR: the highest refresh rate the frames on screen fit (even pacing). With VRR the screen
+  // follows the frame rate up to its refresh rate, so it stays at the highest one (built-in screen).
+  // Left alone, Steam kept its last value there, also its lowest (seen on a Legion Go S: 48 Hz with
+  // VRR on); Steam also hands gamescope its frame limit value as the refresh cycle while its limit
+  // is off. An external display's refresh rate is never changed.
+  const vrrMax = rates.length > 0 ? rates[rates.length - 1] : 0;
+  const hz = perfState?.vrr ? (t.external ? 0 : vrrMax) : fittingRefresh(t.limit, rates);
   // A game started (or another one)
   if (session && session.appid !== app.appid) restoreSteam();
   session ??= { appid: app.appid };
@@ -753,7 +758,9 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
     return (
       <Note color={TONE.green}>
         VRR is on: the screen follows the frame rate, so any frame rate looks even.{" "}
-        {auto ? "The plugin keeps Steam's frame limit off." : "Turn off Steam's frame limit (… → Performance)."}
+        {auto
+          ? `The plugin keeps Steam's frame limit off${external ? "" : " and the refresh rate at its highest"}.`
+          : `Turn off Steam's frame limit${external ? "" : " and set the highest refresh rate"} (… → Performance).`}
       </Note>
     );
   if (!auto || external || output <= 0) return <SteamLimitHint output={output} rates={rates} />;
