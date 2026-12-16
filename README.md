@@ -1,4 +1,6 @@
-# LS Deck
+# Decky LS
+
+*Formerly LS Deck.* Updating from LS Deck keeps everything: it is the same plugin under a new name.
 
 Lossless Scaling frame generation (LSFG 3.1) and scaling on SteamOS devices (Steam Deck, Legion Go S, Steam Machine …), as a Decky plugin, with the
 settings of Lossless Scaling's *Frame Generation* and *Scaling* panels and nothing else. Frame
@@ -81,11 +83,11 @@ fit). Same code as Decky Mango Limiter.
 
 **Games with anti-cheat get a notice** (EasyAntiCheat, BattlEye and others, found by their files in the
 game's folder): a yellow box under the toggle, and a message when you turn such a game on in the list.
-Nothing is blocked: LS Deck runs in them at your own risk, as an anti-cheat could take frame generation for a
+Nothing is blocked: Decky LS runs in them at your own risk, as an anti-cheat could take frame generation for a
 cheat, above all in online games.
 
 **With the other lumen-tools plugins:** Decky Smooth Frames and DeckGlass tell each other what they do in which
-game (`~/.local/share/lumen-tools/deck`). LS Deck and Smooth Frames are never on in the same game; with a
+game (`~/.local/share/lumen-tools/deck`). Decky LS and Smooth Frames are never on in the same game; with a
 DeckGlass shader in the game, both plugins point out that the shader also runs on the generated frames.
 
 ### Scaling
@@ -148,7 +150,7 @@ version per Flatpak runtime (24.08, 25.08, …), and Flatpak does not install it
 of it automatically: when it starts, it installs or updates MangoHud for every runtime version your Flatpak apps use and
 removes versions nothing uses any more. If no Flatpak app needs MangoHud, the newest version stays installed
 for apps installed later and the others are removed. All of this happens in your own Flatpak installation (`--user`), which the plugin may change without a password; Flatpak apps installed system-wide use it too. MangoHud versions installed system-wide are left as they are. Nothing else is touched. **Check now** (in the panel, under *MangoHud for Flatpak
-apps*) does the same at once and shows below what it did. Decky Mango Limiter, LS Deck and Decky Smooth Frames all do
+apps*) does the same at once and shows below what it did. Decky Mango Limiter, Decky LS and Decky Smooth Frames all do
 this; one check is enough for all of them.
 
 By hand, in the desktop mode's terminal:
@@ -170,7 +172,7 @@ Press **Remove from all games** first: it removes the launch options. Then unins
 ## Building
 
 ```
-./scripts/release.sh   # builds the engine and the frontend → release/LS-Deck.zip
+./scripts/release.sh   # builds the engine and the frontend → release/Decky-LS.zip
 ```
 
 Needs git, curl, xz, Python 3, glslangValidator, CMake, Ninja, a C++20 compiler with 32-bit support

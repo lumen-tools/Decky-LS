@@ -1,5 +1,5 @@
 """
-LS Deck backend.
+Decky LS backend.
 
 Lossless Scaling frame generation (LSFG 3.1) on the Steam Deck, with the settings of Lossless
 Scaling's "Frame Generation" panel. The frames are made by the LSFG model in the user's own copy of
@@ -36,9 +36,9 @@ import decky
 
 # --- lumen-tools shared status (begin) ---
 # The Decky plugins by lumen-tools (Steadyframe Limiter, Decky Mango Limiter, Decky Smooth Frames,
-# LS Deck, DeckGlass) tell each other what they do in which game, so that nothing runs twice.
+# Decky LS, Decky Glass) tell each other what they do in which game, so that nothing runs twice.
 # Every plugin writes ~/.local/share/lumen-tools/deck/<plugin>.json and reads the files of the others:
-#   {"plugin": "ls-deck", "name": "LS Deck", "time": <seconds since 1970>,
+#   {"plugin": "ls-deck", "name": "Decky LS", "time": <seconds since 1970>,
 #    "games": {"<appid>": {"frame_generation": true, "limit": 30, "output": 60, "scaling": false}}, ...}
 # "limit": the plugin holds this game's real frames at that rate (0: it does not limit them);
 # "output": frames per second on screen. A file older than SHARED_MAX_AGE seconds belongs to a
@@ -348,7 +348,7 @@ def installed_games():
 # a system-wide installation needs one (in Game Mode nobody can give it: "Deploy not allowed for user").
 # Flatpak apps installed system-wide (RetroDECK ...) load extensions from the user's installation too.
 # MangoHud versions installed system-wide are left as they are. Nothing else is touched.
-# Same block in all lumen-tools Decky plugins (Mango Limiter, LS Deck, Smooth Frames).
+# Same block in all lumen-tools Decky plugins (Mango Limiter, Decky LS, Smooth Frames).
 import fcntl as _fp_fcntl
 
 FLATPAK_MANGOHUD = "org.freedesktop.Platform.VulkanLayer.MangoHud"
@@ -554,7 +554,7 @@ def _is_helper_process(pid):
             or "xalia" in cmd)
 
 
-PLUGIN_NAME = "LS Deck"
+PLUGIN_NAME = "Decky LS"
 BUNDLE_DIR = os.path.join(decky.DECKY_PLUGIN_DIR, "bin", "engine")  # shipped inside the plugin ZIP
 
 HOME = decky.DECKY_USER_HOME
@@ -595,7 +595,7 @@ DECK_MODEL = _deck_model()
 DECK_RATES = {"lcd": (40, 60), "oled": (45, 90)}.get(DECK_MODEL or "")
 
 # ---------------------------------------------------------------------------------------------
-# lumen-tools display (same block in LS Deck, Smooth Frames and Mango Limiter)
+# lumen-tools display (same block in Decky LS, Smooth Frames and Mango Limiter)
 # The display that shows the game is checked whenever it matters (nothing is learned or stored),
 # on any SteamOS device: a handheld's built-in screen, a dock, a TV or a Steam Machine.
 #   built-in screen: the refresh rates from its EDID (the Deck: its known range)
@@ -999,7 +999,7 @@ def mangohud_conf_path(appid: str) -> str:
 
 def mangohud_conf_text(limit: int, method: str) -> str:
     return (
-        "# LS Deck: MangoHud's limiter for the real frames. Written by the plugin.\n"
+        "# Decky LS: MangoHud's limiter for the real frames. Written by the plugin.\n"
         "no_display\n"
         f"fps_limit={int(limit)}\n"
         f"fps_limit_method={method}\n"
@@ -1162,7 +1162,7 @@ class Store:
         self.tell_others()
 
     def tell_others(self):
-        """LS Deck's part of the shared status: where it generates frames and holds the real ones."""
+        """Decky LS's part of the shared status: where it generates frames and holds the real ones."""
         games = {}
         for appid, g in self.data["games"].items():
             if not g["enabled"]:
@@ -1176,7 +1176,7 @@ class Store:
             games[appid] = {"frame_generation": fg and not compare, "limit": limit, "output": output,
                             "scaling": p["scaling"] != "off"}
         try:
-            shared_write("ls-deck", "LS Deck", games)
+            shared_write("ls-deck", "Decky LS", games)
         except OSError as err:
             decky.logger.error(f"shared status: {err}")
 
@@ -1803,7 +1803,7 @@ class Plugin:
                 await self._run(trim_log, appid)
 
     async def _tell(self):
-        """Every 10 s: the shared status (the other plugins see LS Deck runs) and the files that decide
+        """Every 10 s: the shared status (the other plugins see Decky LS runs) and the files that decide
         what runs in which game."""
         while True:
             await asyncio.sleep(10)
@@ -1895,7 +1895,7 @@ class Plugin:
             if not g or not compare_possible(g):
                 raise ValueError("Compare needs frame generation and a frame rate limit")
             if not sess or not sess["on"] or not _game_running(appid, sess):
-                raise ValueError("start the game with LS Deck first")
+                raise ValueError("start the game with Decky LS first")
             self.store.compare[appid] = sess["start"]
         else:
             self.store.compare.pop(appid, None)
@@ -2007,7 +2007,7 @@ class Plugin:
         return done
 
     def _screen_fps(self, appid: str) -> int:
-        """Frames per second on screen while LS Deck generates frames in the running game: the
+        """Frames per second on screen while Decky LS generates frames in the running game: the
         limit x multiplier (Fixed), the target (Adaptive), the limit alone in Compare (as in the
         shared status). 0 in Fixed without a limit."""
         g = self.store.data["games"].get(appid)

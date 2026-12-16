@@ -168,7 +168,7 @@ function isShortcut(appid: string): boolean {
 
 const launchLog = callable<[message: string], void>("log");
 const log = (message: string) => {
-  console.log(`[LS Deck] ${message}`);
+  console.log(`[Decky LS] ${message}`);
   launchLog(message).catch(() => {});
 };
 
@@ -292,7 +292,7 @@ async function applyLaunchOptions(appid: string, wrapper: string, enable: boolea
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// The Deck's refresh rates and anti-cheat (same code in Decky Smooth Frames and LS Deck). Steam's
+// The Deck's refresh rates and anti-cheat (same code in Decky Smooth Frames and Decky LS). Steam's
 // frame limit and refresh rate are set in steam.tsx. Games with anti-cheat get a notice, nothing
 // is blocked.
 // ---------------------------------------------------------------------------------------------
@@ -873,21 +873,21 @@ function Scaling({ profile, onChange }: { profile: Profile; onChange: (p: Profil
 // ---------------------------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------------------------
-// "Manually activate for game": turn LS Deck on in a game before it starts (no restart needed)
+// "Manually activate for game": turn Decky LS on in a game before it starts (no restart needed)
 // ---------------------------------------------------------------------------------------------
 
 
-// Turns LS Deck on or off in a game that does not need to run: the same as the toggle in a running
+// Turns Decky LS on or off in a game that does not need to run: the same as the toggle in a running
 // game (launch option and the game's settings), with the same checks first.
 async function setGameFromList(g: ListedGame, on: boolean): Promise<string | null> {
   const status = await getStatus();
   if (on) {
-    if (!status.installed) return "the frame generation layer is missing (open LS Deck and press Repair).";
+    if (!status.installed) return "the frame generation layer is missing (open Decky LS and press Repair).";
     const tool = await conflictFor(g.appid, await readLaunchOptions(g.appid, g.shortcut));
     if (tool) return `${tool} is on for this game. Turn it off there first – only one per game.`;
     const check = await gameCheck(g.appid);
     if (check.anti_cheat)
-      toaster.toast({ title: "LS Deck", body: `${g.name} uses anti-cheat. LS Deck runs in it at your own risk; an anti-cheat could take it for a cheat, above all online.` });
+      toaster.toast({ title: "Decky LS", body: `${g.name} uses anti-cheat. Decky LS runs in it at your own risk; an anti-cheat could take it for a cheat, above all online.` });
   }
   const ok = await applyLaunchOptions(g.appid, status.wrapper, on);
   if (!ok) return "could not change the launch options.";
@@ -899,11 +899,11 @@ function GamesView({ onBack }: { onBack: () => void }) {
   return (
     <GamesPage
       onBack={onBack}
-      plugin="LS Deck"
+      plugin="Decky LS"
       installed={() => installedGames()}
       enabledGames={async () => (await listGames()).filter((g) => g.enabled).map((g) => g.appid)}
       setGame={setGameFromList}
-      note="Turned on before it starts, a game uses LS Deck from its first start. Settings appear once it runs."
+      note="Turned on before it starts, a game uses Decky LS from its first start. Settings appear once it runs."
     />
   );
 }
@@ -1021,17 +1021,17 @@ function MainContent({ openGames }: { openGames: () => void }) {
       if (tool) {
         setConflict(tool);
         setToggleKey((n) => n + 1); // the toggle goes back
-        toaster.toast({ title: "LS Deck", body: `${tool} is on for this game. Turn it off there first – only one per game.` });
+        toaster.toast({ title: "Decky LS", body: `${tool} is on for this game. Turn it off there first – only one per game.` });
         return;
       }
       const ok = await applyLaunchOptions(app.appid, status.wrapper, on);
       setGame(await setGameEnabled(app.appid, app.name, on));
       setTimeout(async () => setLive(await getLiveStatus(app.appid)), 800);
       setLaunchOk(on ? ok : true);
-      if (on && !ok) toaster.toast({ title: "LS Deck", body: "Could not set the launch option." });
+      if (on && !ok) toaster.toast({ title: "Decky LS", body: "Could not set the launch option." });
       refreshGames();
     } catch (e) {
-      toaster.toast({ title: "LS Deck", body: String(e) });
+      toaster.toast({ title: "Decky LS", body: String(e) });
     } finally {
       setToggling(false);
     }
@@ -1051,12 +1051,12 @@ function MainContent({ openGames }: { openGames: () => void }) {
     setCleaning(false);
     if (app) setGame(await getGame(app.appid));
     refreshGames();
-    toaster.toast({ title: "LS Deck", body: "Lossless Scaling removed from all games." });
+    toaster.toast({ title: "Decky LS", body: "Lossless Scaling removed from all games." });
   };
 
   const doRepair = async () => {
     const r = await repairEngine();
-    toaster.toast({ title: "LS Deck", body: r.ok ? "Reinstalled." : `Failed: ${r.error}` });
+    toaster.toast({ title: "Decky LS", body: r.ok ? "Reinstalled." : `Failed: ${r.error}` });
     await refreshStatus();
   };
 
@@ -1069,7 +1069,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
   // frames per second on screen: Adaptive its target, Fixed the limit × multiplier, Compare real frames only
   const output = fgOn && prof ? (adaptive ? prof.target : prof.limit > 0 ? (game?.compare ? prof.limit : prof.limit * prof.multiplier) : 0) : 0;
   const rates = screenRates(status?.display?.rates ?? [], !!status?.display?.external);
-  // the game runs with LS Deck now: what the plugin set in Steam is shown
+  // the game runs with Decky LS now: what the plugin set in Steam is shown
   const screenLive = !!live && !["no_session", "off", "error"].includes(live.state);
 
   return (
@@ -1111,7 +1111,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
             onChange={toggleGame}
           />
         </PanelSectionRow>
-        {app && live?.anti_cheat && <AntiCheatNotice plugin="LS Deck" />}
+        {app && live?.anti_cheat && <AntiCheatNotice plugin="Decky LS" />}
         {app && enabled && fgOn && (
           <PanelSectionRow>
             <SteamPart
@@ -1174,7 +1174,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
                 setGame(await setCompare(app.appid, on));
                 setTimeout(async () => setLive(await getLiveStatus(app.appid)), 800);
               } catch (e) {
-                toaster.toast({ title: "LS Deck", body: String(e) });
+                toaster.toast({ title: "Decky LS", body: String(e) });
               }
             }}
           />
@@ -1194,7 +1194,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
 
       <OpenGamesButton
         onOpen={openGames}
-        description={`Turn LS Deck on for a game before it starts: no restart needed. On in ${enabledCount} game${enabledCount === 1 ? "" : "s"}.`}
+        description={`Turn Decky LS on for a game before it starts: no restart needed. On in ${enabledCount} game${enabledCount === 1 ? "" : "s"}.`}
       />
       <MangoFlatpakSection />
 
@@ -1206,7 +1206,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
               description={`Lossless Scaling is on in ${enabledCount} game${enabledCount === 1 ? "" : "s"}. This turns it off everywhere and cleans up the launch options – do this before uninstalling the plugin.`}
               onClick={removeAll}
             >
-              {cleaning ? "Removing…" : enabledCount === 0 ? "No game has LS Deck" : "Remove from all games"}
+              {cleaning ? "Removing…" : enabledCount === 0 ? "No game has Decky LS" : "Remove from all games"}
             </ButtonItem>
           </PanelSectionRow>
         </PanelSection>
@@ -1225,8 +1225,8 @@ export default definePlugin(() => {
     .then((s) => startSteamSync(s.display?.builtin_rates ?? []))
     .catch(() => startSteamSync([]));
   return {
-    name: "LS Deck",
-    titleView: <div className={staticClasses.Title}>LS Deck</div>,
+    name: "Decky LS",
+    titleView: <div className={staticClasses.Title}>Decky LS</div>,
     content: <Content />,
     icon: <MdAutoAwesomeMotion />,
     onDismount() {

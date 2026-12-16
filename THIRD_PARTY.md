@@ -32,7 +32,7 @@ itself is not part of the plugin.
 ## lumen-tools' frame pacer (in the bundled layer)
 
 The real frames are paced by lumen-tools' own frame pacer (`pacer.hpp` and `vblank.hpp`, copied into the patch as
-`engine/mako-render/src/steadyframe/`; the same pacer in Decky Smooth Frames and LS Deck). It may be used under the MIT
+`engine/mako-render/src/steadyframe/`; the same pacer in Decky Smooth Frames and Decky LS). It may be used under the MIT
 License; the licence text is in the patch (`src/steadyframe/LICENSE-MIT`).
 
 - Frame pacer: MIT License, Copyright (c) 2026 lumen-tools
