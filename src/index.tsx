@@ -98,7 +98,7 @@ interface Live {
   age?: number;
   external?: boolean; // an external display is connected (its refresh rates are left alone)
   anti_cheat?: boolean; // the game's folder holds anti-cheat files
-  shader?: string; // DeckGlass' shader in this game
+  shader?: string; // Decky Glass' shader in this game
   // Compare: the base frame rate limit in force
   limit?: number;
   mangohud?: boolean; // this session's real frames are held by MangoHud
@@ -1141,7 +1141,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
         {app && enabled && fgOn && !!live?.shader && (
           <PanelSectionRow>
             <div style={{ fontSize: "12px", color: TONE_COLOR.yellow }}>
-              DeckGlass also shows a shader in this game ({live.shader}). Both work together, but the shader then runs on every
+              Decky Glass also shows a shader in this game ({live.shader}). Both work together, but the shader then runs on every
               generated frame too and costs extra GPU time. If the game stutters, turn one of them off.
             </div>
           </PanelSectionRow>

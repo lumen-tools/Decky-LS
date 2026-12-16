@@ -86,9 +86,9 @@ game's folder): a yellow box under the toggle, and a message when you turn such 
 Nothing is blocked: Decky LS runs in them at your own risk, as an anti-cheat could take frame generation for a
 cheat, above all in online games.
 
-**With the other lumen-tools plugins:** Decky Smooth Frames and DeckGlass tell each other what they do in which
+**With the other lumen-tools plugins:** Decky Smooth Frames and Decky Glass tell each other what they do in which
 game (`~/.local/share/lumen-tools/deck`). Decky LS and Smooth Frames are never on in the same game; with a
-DeckGlass shader in the game, both plugins point out that the shader also runs on the generated frames.
+Decky Glass shader in the game, both plugins point out that the shader also runs on the generated frames.
 
 ### Scaling
 

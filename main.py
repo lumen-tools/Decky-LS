@@ -35,7 +35,7 @@ import time
 import decky
 
 # --- lumen-tools shared status (begin) ---
-# The Decky plugins by lumen-tools (Steadyframe Limiter, Decky Mango Limiter, Decky Smooth Frames,
+# The Decky plugins by lumen-tools (Decky Mango Limiter, Decky Smooth Frames,
 # Decky LS, Decky Glass) tell each other what they do in which game, so that nothing runs twice.
 # Every plugin writes ~/.local/share/lumen-tools/deck/<plugin>.json and reads the files of the others:
 #   {"plugin": "ls-deck", "name": "Decky LS", "time": <seconds since 1970>,
@@ -2032,7 +2032,7 @@ class Plugin:
             st = await self._run(live_status, appid, g.get("changed", 0), self.store.compare_active(appid))
             st["anti_cheat"] = await self._run(has_anti_cheat, appid)
             st["external"] = await self._run(external_display)
-            # DeckGlass' shader in this game (it also runs on every generated frame)
+            # Decky Glass' shader in this game (it also runs on every generated frame)
             st["shader"] = next((g.get("shader") for g in await self._run(shared_game, "ls-deck", appid)
                                  if g.get("plugin") == "deckglass" and g.get("shader")), "")
             return st
