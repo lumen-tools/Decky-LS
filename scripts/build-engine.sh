@@ -8,6 +8,9 @@
 # (MIT, lined up with the display's refreshes), and on Gamescope a generated batch is spread across
 # the real frame interval when the screen does not already show one output per refresh (a
 # refresh rate that is a multiple of the output rate, or VRR), as MAKO does on desktop compositors.
+# With frame generation on, an output worker thread presents the generated and real images at
+# fixed target times (one output behind the real frame, lined up with the refreshes without VRR),
+# so the game's present call no longer waits for them; calls on the game's queue are serialized.
 #
 # The Vulkan layer is built from source for 64- and 32-bit games; mako-launch, the layer manifests
 # and MAKO's license files come unmodified from the official release archive. Output: bin/engine.
@@ -63,5 +66,5 @@ cp "$work/release/share/doc/mako-render/LICENSE.md" "$out/licenses/MAKO-LICENSE.
 cp "$work/release/share/doc/mako-render/THIRD_PARTY_NOTICES.md" "$out/licenses/MAKO-THIRD_PARTY_NOTICES.md"
 sed -n '1,/^\/\/ MIT LICENSE/p' "$work/mako/engine/mako-render/src/shaders/ffx_a.h" > "$out/licenses/AMD-FSR1-LICENSE.txt"
 cp "$PATCH" "$out/licenses/"
-echo "$VERSION+fsr1.5" > "$out/VERSION"
+echo "$VERSION+fsr2.0" > "$out/VERSION"
 echo "engine: MAKO Renderer $VERSION with FSR 1 -> $out"

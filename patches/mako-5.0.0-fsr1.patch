@@ -35,6 +35,142 @@ index de29d23..eab2745 100644
          profile.insert("scaling_enabled", conf.scaling_enabled);
          profile.insert(
              "swapchain_image_count_compatibility",
+diff --git a/engine/mako-render/CMakeLists.txt b/engine/mako-render/CMakeLists.txt
+index f1d98da..89e201d 100644
+--- a/engine/mako-render/CMakeLists.txt
++++ b/engine/mako-render/CMakeLists.txt
+@@ -13,6 +13,8 @@ set(LAYER_SOURCES
+     "src/swapchain/present/generated_frames.cpp"
+     "src/swapchain/present/real_frames.cpp"
+     "src/swapchain/present/retirement.cpp"
++    "src/swapchain/output_worker.cpp"
++    "src/queue_sync.cpp"
+     "src/swapchain/profile.cpp"
+     "src/swapchain/resources.cpp"
+     "src/swapchain/status.cpp"
+@@ -281,6 +283,15 @@ if(BUILD_TESTING)
+     mako_register_portable_policy_test(
+         mako-swapchain-retirement-tests swapchain-retirement)
+ 
++    # Modified by lumen-tools (2026) for LS Deck: output worker, grid and queue locks.
++    add_executable(mako-lsdeck-output-worker-tests
++        "tests/lsdeck_output_worker_tests.cpp" "src/swapchain/output_worker.cpp"
++        "src/queue_sync.cpp" "src/present_diagnostics.cpp")
++    target_include_directories(mako-lsdeck-output-worker-tests PRIVATE "src")
++    target_link_libraries(mako-lsdeck-output-worker-tests
++        PRIVATE mako-adaptive ${CMAKE_DL_LIBS})
++    add_test(NAME lsdeck-output-worker COMMAND mako-lsdeck-output-worker-tests)
++
+     add_executable(mako-present-timing-tests "tests/present_timing_tests.cpp")
+     target_include_directories(mako-present-timing-tests PRIVATE "src")
+     add_test(NAME present-timing COMMAND mako-present-timing-tests)
+diff --git a/engine/mako-render/src/entrypoint.cpp b/engine/mako-render/src/entrypoint.cpp
+index 38f09d6..9553ca0 100644
+--- a/engine/mako-render/src/entrypoint.cpp
++++ b/engine/mako-render/src/entrypoint.cpp
+@@ -9,6 +9,8 @@
+ #include "mako-common/vulkan/vulkan.hpp"
+ #include "mako-common/vulkan/device_features.hpp"
+ #include "present_diagnostics.hpp"
++#include "queue_sync.hpp"
++#include "swapchain/output_worker.hpp"
+ #include "swapchain/swapchain.hpp"
+ #include "swapchain/application_acquire_budget.hpp"
+ #include "swapchain/create_policy.hpp"
+@@ -1086,6 +1088,7 @@ namespace {
+         // create layer instance
+         bool layerDeviceInserted = false;
+         const auto discardLayerDevice = [&]() noexcept {
++            queue_sync::uninstall(*device);  // lumen-tools: native devices are not locked
+             std::erase_if(
+                 instance_info->queueIdentities,
+                 [deviceHandle = *device](const auto& entry) {
+@@ -1109,12 +1112,18 @@ namespace {
+                       "with graphics and compute support"
+                     : "the application did not create an ordinary graphics queue family");
+             }
++            auto deviceFuncs = vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
++                true, frameGenerationInteropEnabled);
++            // Modified by lumen-tools (2026) for LS Deck: MAKO's output worker presents on the
++            // application's queue from its own thread, so every call on that queue, the
++            // application's and MAKO's own, is serialized per queue (queue_sync.hpp).
++            queue_sync::install(*device, *info, instance_info->funcs.GetDeviceProcAddr,
++                deviceFuncs);
+             auto [wrapper, inserted] = instance_info->devices.emplace(
+                 *device,
+                 vk::Vulkan(
+                     instance_info->handles.front(), *device, physdev,
+-                    instance_info->funcs, vk::initVulkanDeviceFuncs(instance_info->funcs, *device,
+-                        true, frameGenerationInteropEnabled),
++                    instance_info->funcs, deviceFuncs,
+                     *layerQueueFamily,
+                     frameGenerationInteropEnabled,
+                     true, setLoaderData, std::nullopt, shaderFloat16Enabled,
+@@ -1235,6 +1244,7 @@ namespace {
+         }
+ 
+         vkDestroyDevice(device, alloc);
++        queue_sync::uninstall(device);  // lumen-tools: LS Deck queue locks
+     }
+ 
+     // destroy instance
+@@ -1430,6 +1440,10 @@ namespace {
+             return instance_info->funcs.GetDeviceProcAddr(device, name);
+         }
+ 
++        // lumen-tools: LS Deck queue locks for this device's queue commands.
++        if (const auto locked = queue_sync::procAddr(device, name))
++            return locked;
++
+         auto func = getProcAddr(name);
+         if (func) return func;
+ 
+@@ -2430,6 +2444,11 @@ namespace {
+             // Keep MAKO's old context and scaler resources alive until the
+             // application explicitly destroys that handle.
+ 
++            // Modified by lumen-tools (2026) for LS Deck: creating with oldSwapchain needs
++            // host access to it; the output worker presents its queued outputs first.
++            if (info->oldSwapchain != VK_NULL_HANDLE)
++                layer_info->root.stopOutputWorker(info->oldSwapchain);
++
+             // A live factor change can make the upper role request recreation
+             // immediately after it observes a new profile. Force the lower
+             // role past the present-path polling interval here so both split
+@@ -3560,9 +3579,14 @@ namespace {
+             timeout, [&] {
+                 return acquireWithinApplicationBudget(swapchain, timeout, [&] {
+                     return timeApplicationAcquire(swapchain, [&] {
+-                        return mapping->second.get().df().AcquireNextImageKHR(
+-                            device, swapchain, timeout, semaphore, fence,
+-                            imageIndex);
++                        // lumen-tools: LS Deck output worker; swapchain lock per attempt.
++                        const auto worker = outputWorkerFor(swapchain);
++                        return acquireWithOutputWorker(worker.get(), timeout,
++                                [&](const uint64_t wait) {
++                            return mapping->second.get().df().AcquireNextImageKHR(
++                                device, swapchain, wait, semaphore, fence,
++                                imageIndex);
++                        });
+                     });
+                 });
+             });
+@@ -3587,7 +3611,14 @@ namespace {
+                 return acquireWithinApplicationBudget(info->swapchain,
+                         info->timeout, [&] {
+                     return timeApplicationAcquire(info->swapchain, [&] {
+-                        return lower(device, info, imageIndex);
++                        // lumen-tools: LS Deck output worker; swapchain lock per attempt.
++                        const auto worker = outputWorkerFor(info->swapchain);
++                        return acquireWithOutputWorker(worker.get(), info->timeout,
++                                [&](const uint64_t wait) {
++                            VkAcquireNextImageInfoKHR attempt = *info;
++                            attempt.timeout = wait;
++                            return lower(device, &attempt, imageIndex);
++                        });
+                     });
+                 });
+             });
 diff --git a/engine/mako-render/src/gamescope_scaling_surface.cpp b/engine/mako-render/src/gamescope_scaling_surface.cpp
 index 39c5faf..ba9e888 100644
 --- a/engine/mako-render/src/gamescope_scaling_surface.cpp
@@ -139,6 +275,37 @@ index 39c5faf..ba9e888 100644
      }
      wl_argument args[2]{{.u = found->second->server}, {.u = found->second->window}};
      impl->marshal(content->second->proxy, 1, nullptr, 1, 0, args);
+diff --git a/engine/mako-render/src/instance.cpp b/engine/mako-render/src/instance.cpp
+index 4c677ec..80424b3 100644
+--- a/engine/mako-render/src/instance.cpp
++++ b/engine/mako-render/src/instance.cpp
+@@ -2044,5 +2044,8 @@ std::optional<Swapchain> Root::takeSwapchainContext(
+     }
+     if (context.empty())
+         return std::nullopt;
++    // Modified by lumen-tools (2026) for LS Deck: the output worker presents through this
++    // context; end it before the context moves.
++    context.mapped().stopOutputWorker();
+     return std::optional<Swapchain>{std::move(context.mapped())};
+ }
+diff --git a/engine/mako-render/src/instance.hpp b/engine/mako-render/src/instance.hpp
+index 62630ff..96452c3 100644
+--- a/engine/mako-render/src/instance.hpp
++++ b/engine/mako-render/src/instance.hpp
+@@ -208,6 +208,13 @@ namespace mako::layer {
+         /// remove swapchain context
+         /// @param swapchain swapchain handle
+         void removeSwapchainContext(VkSwapchainKHR swapchain);
++        /// LS Deck: present the queued outputs of a swapchain that is being
++        /// retired (oldSwapchain of a new one) and end its output worker.
++        void stopOutputWorker(VkSwapchainKHR swapchain) {
++            const auto it = this->swapchains.find(swapchain);
++            if (it != this->swapchains.end())
++                it->second.stopOutputWorker();
++        }
+     private:
+         void startRuntimeHealth(const vk::Vulkan& vk) noexcept;
+         std::shared_ptr<present_diagnostics::GpuLoadMonitor> gpuLoadForDevice(const vk::Vulkan& vk) noexcept;
 diff --git a/engine/mako-render/src/presentation_policy.hpp b/engine/mako-render/src/presentation_policy.hpp
 index 8e2c0e7..e6d6efa 100644
 --- a/engine/mako-render/src/presentation_policy.hpp
@@ -272,6 +439,299 @@ index d0bbfd8..48031a1 100644
      /// A proven Steady 2x cadence keeps its established FIFO handoff. Under
      /// VRR, Steady may request a validated higher full batch, while Fractional
      /// may hand off only an already accepted constant integer cadence with no
+diff --git a/engine/mako-render/src/queue_sync.cpp b/engine/mako-render/src/queue_sync.cpp
+new file mode 100644
+index 0000000..3d3fdca
+--- /dev/null
++++ b/engine/mako-render/src/queue_sync.cpp
+@@ -0,0 +1,248 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++// Modified by lumen-tools (2026) for LS Deck: added file (see queue_sync.hpp).
++
++#include "queue_sync.hpp"
++
++#include <algorithm>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <shared_mutex>
++#include <string_view>
++#include <unordered_map>
++#include <vector>
++
++namespace mako::layer::queue_sync {
++
++namespace {
++
++    struct Device {
++        VkDevice handle{VK_NULL_HANDLE};
++        PFN_vkQueueSubmit submit{nullptr};
++        PFN_vkQueueSubmit2 submit2{nullptr};
++        PFN_vkQueueSubmit2 submit2Khr{nullptr};
++        PFN_vkQueueBindSparse bindSparse{nullptr};
++        PFN_vkQueueWaitIdle waitIdle{nullptr};
++        PFN_vkQueuePresentKHR present{nullptr};
++        PFN_vkDeviceWaitIdle deviceWaitIdle{nullptr};
++    };
++
++    struct Queue {
++        std::mutex mutex;
++        std::shared_ptr<const Device> device;
++    };
++
++    struct Registry {
++        std::shared_mutex mutex;
++        std::unordered_map<VkDevice, std::shared_ptr<const Device>> devices;
++        std::unordered_map<VkQueue, std::shared_ptr<Queue>> queues;
++    };
++
++    Registry& registry() {
++        // Never destroyed: a late call from another thread during process
++        // exit must not find a destroyed map.
++        static auto* instance = new Registry(); // NOLINT (intentional leak)
++        return *instance;
++    }
++
++    const void* dispatchKey(const void* handle) {
++        return *static_cast<const void* const*>(handle);
++    }
++
++    std::shared_ptr<Queue> findQueue(const VkQueue queue) {
++        auto& reg = registry();
++        {
++            const std::shared_lock lock(reg.mutex);
++            const auto found = reg.queues.find(queue);
++            if (found != reg.queues.end())
++                return found->second;
++        }
++        // A queue the application obtained in a way the creation-time
++        // registration did not cover: identify its device by the loader's
++        // dispatch table, which every queue shares with its device.
++        const std::unique_lock lock(reg.mutex);
++        const auto found = reg.queues.find(queue);
++        if (found != reg.queues.end())
++            return found->second;
++        for (const auto& [device, entry] : reg.devices) {
++            if (dispatchKey(device) != dispatchKey(queue))
++                continue;
++            auto created = std::make_shared<Queue>();
++            created->device = entry;
++            reg.queues.emplace(queue, created);
++            return created;
++        }
++        return nullptr;
++    }
++
++    std::shared_ptr<const Device> findDevice(const VkDevice device) {
++        auto& reg = registry();
++        const std::shared_lock lock(reg.mutex);
++        const auto found = reg.devices.find(device);
++        return found == reg.devices.end() ? nullptr : found->second;
++    }
++
++    template <typename Call>
++    VkResult locked(const VkQueue queue, Call&& call) {
++        const auto entry = findQueue(queue);
++        if (!entry)
++            return VK_ERROR_INITIALIZATION_FAILED;
++        const std::lock_guard lock(entry->mutex);
++        return std::forward<Call>(call)(*entry->device);
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit(VkQueue queue, uint32_t count,
++            const VkSubmitInfo* submits, VkFence fence) {
++        return locked(queue, [&](const Device& device) {
++            return device.submit(queue, count, submits, fence);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2(VkQueue queue, uint32_t count,
++            const VkSubmitInfo2* submits, VkFence fence) {
++        return locked(queue, [&](const Device& device) {
++            return device.submit2(queue, count, submits, fence);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueueSubmit2KHR(VkQueue queue, uint32_t count,
++            const VkSubmitInfo2* submits, VkFence fence) {
++        return locked(queue, [&](const Device& device) {
++            return device.submit2Khr(queue, count, submits, fence);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueueBindSparse(VkQueue queue, uint32_t count,
++            const VkBindSparseInfo* binds, VkFence fence) {
++        return locked(queue, [&](const Device& device) {
++            return device.bindSparse(queue, count, binds, fence);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueueWaitIdle(VkQueue queue) {
++        return locked(queue, [&](const Device& device) {
++            return device.waitIdle(queue);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL QueuePresentKHR(VkQueue queue,
++            const VkPresentInfoKHR* info) {
++        return locked(queue, [&](const Device& device) {
++            return device.present(queue, info);
++        });
++    }
++
++    VKAPI_ATTR VkResult VKAPI_CALL DeviceWaitIdle(VkDevice device) {
++        const auto entry = findDevice(device);
++        if (!entry)
++            return VK_ERROR_INITIALIZATION_FAILED;
++        // Every queue of the device, always in address order: each other
++        // caller holds at most one of these locks, so this cannot deadlock.
++        std::vector<std::shared_ptr<Queue>> queues;
++        {
++            auto& reg = registry();
++            const std::shared_lock lock(reg.mutex);
++            for (const auto& [handle, queue] : reg.queues)
++                if (queue->device.get() == entry.get())
++                    queues.push_back(queue);
++        }
++        std::ranges::sort(queues, std::less<>{}, [](const auto& queue) { return queue.get(); });
++        std::vector<std::unique_lock<std::mutex>> locks;
++        locks.reserve(queues.size());
++        for (const auto& queue : queues)
++            locks.emplace_back(queue->mutex);
++        return entry->deviceWaitIdle(device);
++    }
++
++}
++
++void install(const VkDevice device, const VkDeviceCreateInfo& createInfo,
++        const PFN_vkGetDeviceProcAddr getDeviceProcAddr, vk::VulkanDeviceFuncs& funcs) {
++    const auto get = [&](const char* name) { return getDeviceProcAddr(device, name); };
++    auto entry = std::make_shared<Device>();
++    entry->handle = device;
++    entry->submit = funcs.QueueSubmit;
++    entry->submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(get("vkQueueSubmit2"));
++    entry->submit2Khr = reinterpret_cast<PFN_vkQueueSubmit2>(get("vkQueueSubmit2KHR"));
++    entry->bindSparse = reinterpret_cast<PFN_vkQueueBindSparse>(get("vkQueueBindSparse"));
++    entry->waitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(get("vkQueueWaitIdle"));
++    entry->present = funcs.QueuePresentKHR;
++    entry->deviceWaitIdle = funcs.DeviceWaitIdle;
++    const auto getQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(get("vkGetDeviceQueue2"));
++
++    std::vector<VkQueue> queues;
++    for (uint32_t i = 0; i < createInfo.queueCreateInfoCount; ++i) {
++        const auto& requested = createInfo.pQueueCreateInfos[i];
++        for (uint32_t index = 0; index < requested.queueCount; ++index) {
++            VkQueue queue{VK_NULL_HANDLE};
++            if (requested.flags == 0) {
++                funcs.GetDeviceQueue(device, requested.queueFamilyIndex, index, &queue);
++            } else if (getQueue2) {
++                const VkDeviceQueueInfo2 info{
++                    .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
++                    .flags = requested.flags,
++                    .queueFamilyIndex = requested.queueFamilyIndex,
++                    .queueIndex = index,
++                };
++                getQueue2(device, &info, &queue);
++            }
++            if (queue != VK_NULL_HANDLE)
++                queues.push_back(queue);
++        }
++    }
++
++    auto& reg = registry();
++    {
++        const std::unique_lock lock(reg.mutex);
++        reg.devices.insert_or_assign(device, entry);
++        for (const auto queue : queues) {
++            auto created = std::make_shared<Queue>();
++            created->device = entry;
++            reg.queues.insert_or_assign(queue, std::move(created));
++        }
++    }
++
++    if (funcs.QueueSubmit)
++        funcs.QueueSubmit = QueueSubmit;
++    if (funcs.QueuePresentKHR)
++        funcs.QueuePresentKHR = QueuePresentKHR;
++    if (funcs.DeviceWaitIdle)
++        funcs.DeviceWaitIdle = DeviceWaitIdle;
++}
++
++void uninstall(const VkDevice device) {
++    auto& reg = registry();
++    const std::unique_lock lock(reg.mutex);
++    const auto found = reg.devices.find(device);
++    if (found == reg.devices.end())
++        return;
++    const auto* entry = found->second.get();
++    std::erase_if(reg.queues, [&](const auto& queue) { return queue.second->device.get() == entry; });
++    reg.devices.erase(found);
++}
++
++PFN_vkVoidFunction procAddr(const VkDevice device, const char* name) {
++    const auto entry = findDevice(device);
++    if (!entry || !name)
++        return nullptr;
++    const std::string_view command(name);
++    const auto pick = [](const auto lower, const auto trampoline) {
++        return lower ? reinterpret_cast<PFN_vkVoidFunction>(trampoline) : nullptr;
++    };
++    if (command == "vkQueueSubmit")
++        return pick(entry->submit, QueueSubmit);
++    if (command == "vkQueueSubmit2")
++        return pick(entry->submit2, QueueSubmit2);
++    if (command == "vkQueueSubmit2KHR")
++        return pick(entry->submit2Khr, QueueSubmit2KHR);
++    if (command == "vkQueueBindSparse")
++        return pick(entry->bindSparse, QueueBindSparse);
++    if (command == "vkQueueWaitIdle")
++        return pick(entry->waitIdle, QueueWaitIdle);
++    if (command == "vkDeviceWaitIdle")
++        return pick(entry->deviceWaitIdle, DeviceWaitIdle);
++    return nullptr;
++}
++
++}
+diff --git a/engine/mako-render/src/queue_sync.hpp b/engine/mako-render/src/queue_sync.hpp
+new file mode 100644
+index 0000000..cc604f5
+--- /dev/null
++++ b/engine/mako-render/src/queue_sync.hpp
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++// Modified by lumen-tools (2026) for LS Deck: added file.
++//
++// External synchronization of the application's queues. Vulkan requires the
++// host to serialize every vkQueueSubmit/vkQueueSubmit2/vkQueueBindSparse/
++// vkQueueWaitIdle/vkQueuePresentKHR on one VkQueue, and vkDeviceWaitIdle with
++// all of them. MAKO's output worker presents from its own thread on the
++// application's present queue, while the application (DXVK: its submission
++// thread) keeps submitting to that queue. Every such call, the application's
++// and MAKO's own, therefore passes through one mutex per queue.
++
++#pragma once
++
++#include "mako-common/vulkan/vulkan.hpp"
++
++#include <vulkan/vulkan_core.h>
++
++namespace mako::layer::queue_sync {
++
++    /// Register a newly created application device and its queues, and route
++    /// MAKO's own queue calls in `funcs` through the per-queue locks.
++    void install(VkDevice device, const VkDeviceCreateInfo& createInfo,
++        PFN_vkGetDeviceProcAddr getDeviceProcAddr, vk::VulkanDeviceFuncs& funcs);
++
++    /// Forget a device after the lower vkDestroyDevice returned.
++    void uninstall(VkDevice device);
++
++    /// The locked command for an application lookup, or null when this device
++    /// is not registered, the name is not a queue command, or the lower chain
++    /// does not provide the command.
++    [[nodiscard]] PFN_vkVoidFunction procAddr(VkDevice device, const char* name);
++
++}
 diff --git a/engine/mako-render/src/shaders/ffx_a.h b/engine/mako-render/src/shaders/ffx_a.h
 new file mode 100644
 index 0000000..80fcd43
@@ -5062,11 +5522,653 @@ index 0000000..cdc1a67
 +#endif
 +
 +}  // namespace steadyframe
+diff --git a/engine/mako-render/src/swapchain/output_worker.cpp b/engine/mako-render/src/swapchain/output_worker.cpp
+new file mode 100644
+index 0000000..145a420
+--- /dev/null
++++ b/engine/mako-render/src/swapchain/output_worker.cpp
+@@ -0,0 +1,230 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++// Modified by lumen-tools (2026) for LS Deck: added file (see output_worker.hpp).
++
++#include "swapchain/output_worker.hpp"
++#include "present_diagnostics.hpp"
++
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <locale>
++#include <sstream>
++#include <unordered_map>
++
++#include <pthread.h>
++
++namespace mako::layer {
++
++namespace {
++    double milliseconds(const std::chrono::steady_clock::duration duration) {
++        return std::chrono::duration<double, std::milli>(duration).count();
++    }
++
++    struct WorkerRegistry {
++        std::mutex mutex;
++        std::unordered_map<VkSwapchainKHR, std::shared_ptr<OutputWorker>> workers;
++    };
++
++    WorkerRegistry& workerRegistry() {
++        static auto* registry = new WorkerRegistry(); // NOLINT (intentional leak, see queue_sync)
++        return *registry;
++    }
++}
++
++OutputWorker::OutputWorker(PresentFunction present) : present(std::move(present)) {}
++
++OutputWorker::~OutputWorker() {
++    this->stop();
++}
++
++void OutputWorker::submit(std::vector<Job>&& batch) {
++    std::unique_lock lock(this->mutex);
++    if (this->stopping) {
++        // Stopped (swapchain retired or destroyed): the images are acquired
++        // and must still reach the driver, so present them here, at once.
++        lock.unlock();
++        for (auto& job : batch) {
++            const std::lock_guard wsiLock(this->wsi);
++            VkResult presented = VK_ERROR_UNKNOWN;
++            try {
++                presented = this->present(job);
++            } catch (...) {}
++            const std::lock_guard resultLock(this->mutex);
++            if (presented < 0 && this->result >= 0)
++                this->result = presented;
++        }
++        return;
++    }
++    for (auto& job : batch)
++        this->jobs.push_back(std::move(job));
++    if (!this->thread.joinable())
++        this->thread = std::thread([this] { this->run(); });
++    lock.unlock();
++    this->wake.notify_all();
++}
++
++size_t OutputWorker::pending() {
++    const std::lock_guard lock(this->mutex);
++    return this->jobs.size() + (this->busy ? 1 : 0);
++}
++
++void OutputWorker::drain() {
++    std::unique_lock lock(this->mutex);
++    this->idle.wait(lock, [this] {
++        return (this->jobs.empty() && !this->busy) || this->ended;
++    });
++}
++
++void OutputWorker::stop() {
++    {
++        const std::lock_guard lock(this->mutex);
++        this->stopping = true;
++        this->flushing = true;
++    }
++    this->wake.notify_all();
++    if (this->thread.joinable() && this->thread.get_id() != std::this_thread::get_id())
++        this->thread.join();
++}
++
++bool OutputWorker::stopped() {
++    const std::lock_guard lock(this->mutex);
++    return this->stopping;
++}
++
++VkResult OutputWorker::takeResult() {
++    const std::lock_guard lock(this->mutex);
++    return std::exchange(this->result, VK_SUCCESS);
++}
++
++void OutputWorker::run() {
++    pthread_setname_np(pthread_self(), "mako-output");
++    std::unique_lock lock(this->mutex);
++    for (;;) {
++        this->wake.wait(lock, [this] { return this->stopping || !this->jobs.empty(); });
++        if (this->jobs.empty())
++            break;
++        const auto target = this->jobs.front().target;
++        // Sleep most of the way interruptibly (a flush presents at once),
++        // the rest precisely without the lock.
++        const auto coarse = target - std::chrono::milliseconds(2);
++        if (!this->flushing && Clock::now() < coarse)
++            this->wake.wait_until(lock, coarse, [this] { return this->flushing; });
++        Job job = std::move(this->jobs.front());
++        this->jobs.pop_front();
++        this->busy = true;
++        const bool immediate = this->flushing;
++        lock.unlock();
++
++        if (!immediate)
++            steadyframe::precise_sleep_until(target);
++        VkResult presented = VK_ERROR_UNKNOWN;
++        {
++            const std::lock_guard wsiLock(this->wsi);
++            try {
++                presented = this->present(job);
++            } catch (const std::exception& error) {
++                std::cerr << "MAKO Renderer: LS Deck output worker present failed: "
++                          << error.what() << '\n';
++            } catch (...) {
++                std::cerr << "MAKO Renderer: LS Deck output worker present failed\n";
++            }
++        }
++        if (!immediate)
++            this->report(target, Clock::now(), job.real);
++
++        lock.lock();
++        if (presented < 0) {
++            if (this->result >= 0)
++                this->result = presented;
++        } else if (presented == VK_SUBOPTIMAL_KHR && this->result == VK_SUCCESS) {
++            this->result = presented;
++        }
++        this->busy = false;
++        this->idle.notify_all();
++    }
++    this->ended = true;
++    this->idle.notify_all();
++}
++
++void OutputWorker::report(const Clock::time_point target, const Clock::time_point presented,
++        const bool real) {
++    static_cast<void>(real);
++    auto& w = this->window;
++    if (w.outputs == 0)
++        w.started = presented;
++    const auto late = presented - target;
++    w.lateMax = std::max(w.lateMax, late);
++    if (late > std::chrono::milliseconds(1))
++        w.late++;
++    if (w.lastPresent) {
++        const auto interval = presented - *w.lastPresent;
++        w.intervalMin = std::min(w.intervalMin, interval);
++        w.intervalMax = std::max(w.intervalMax, interval);
++    }
++    if (w.lastTarget) {
++        const auto interval = target - *w.lastTarget;
++        w.targetIntervalMin = std::min(w.targetIntervalMin, interval);
++        w.targetIntervalMax = std::max(w.targetIntervalMax, interval);
++    }
++    w.lastPresent = presented;
++    w.lastTarget = target;
++    w.outputs++;
++    if (presented - w.started < std::chrono::seconds(2))
++        return;
++    if (present_diagnostics::enabled() && w.outputs > 1) {
++        std::ostringstream line;
++        line.imbue(std::locale::classic());
++        line << "MAKO Renderer: present diagnostics: operation=lsdeck-output-worker"
++             << " outputs=" << w.outputs
++             << " output_fps=" << static_cast<double>(w.outputs - 1) /
++                    std::chrono::duration<double>(presented - w.started).count()
++             << " interval_min_ms=" << milliseconds(w.intervalMin)
++             << " interval_max_ms=" << milliseconds(w.intervalMax)
++             << " target_interval_min_ms=" << milliseconds(w.targetIntervalMin)
++             << " target_interval_max_ms=" << milliseconds(w.targetIntervalMax)
++             << " late_over_1ms=" << w.late
++             << " late_max_ms=" << milliseconds(w.lateMax) << '\n';
++        std::cerr << line.str();
++    }
++    const auto lastPresent = w.lastPresent;
++    const auto lastTarget = w.lastTarget;
++    w = Window{};
++    w.lastPresent = lastPresent;
++    w.lastTarget = lastTarget;
++}
++
++void registerOutputWorker(const VkSwapchainKHR swapchain, std::shared_ptr<OutputWorker> worker) {
++    auto& registry = workerRegistry();
++    const std::lock_guard lock(registry.mutex);
++    registry.workers.insert_or_assign(swapchain, std::move(worker));
++}
++
++void unregisterOutputWorker(const VkSwapchainKHR swapchain) {
++    std::shared_ptr<OutputWorker> removed;
++    {
++        auto& registry = workerRegistry();
++        const std::lock_guard lock(registry.mutex);
++        const auto found = registry.workers.find(swapchain);
++        if (found == registry.workers.end())
++            return;
++        removed = std::move(found->second);
++        registry.workers.erase(found);
++    }
++}
++
++std::shared_ptr<OutputWorker> outputWorkerFor(const VkSwapchainKHR swapchain) {
++    auto& registry = workerRegistry();
++    const std::lock_guard lock(registry.mutex);
++    const auto found = registry.workers.find(swapchain);
++    return found == registry.workers.end() ? nullptr : found->second;
++}
++
++bool outputWorkerAllowed() {
++    static const bool allowed = [] {
++        const char* value = std::getenv("LSDECK_OUTPUT_WORKER");
++        return !(value && std::strcmp(value, "0") == 0);
++    }();
++    return allowed;
++}
++
++}
+diff --git a/engine/mako-render/src/swapchain/output_worker.hpp b/engine/mako-render/src/swapchain/output_worker.hpp
+new file mode 100644
+index 0000000..8bd33ac
+--- /dev/null
++++ b/engine/mako-render/src/swapchain/output_worker.hpp
+@@ -0,0 +1,392 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++// Modified by lumen-tools (2026) for LS Deck: added file.
++//
++// LS Deck output worker. Without it MAKO hands the generated and the real
++// image to the driver inside the game's own present call and waits there with
++// a CPU clock: the game is held for most of its frame, and every hitch of the
++// game's thread moves the outputs. With it the game's present only copies the
++// real image, starts generation, acquires and fills the generated images and
++// queues "present jobs" with target times; it then returns. One thread per
++// swapchain waits for each target time (OS sleep, then a short spin) and
++// presents. The targets lie on a fixed grid one output interval behind the
++// real frame (about one output of extra latency), so small changes in when
++// the game's frames arrive do not move the outputs.
++
++#pragma once
++
++#include "mako-common/vulkan/vulkan.hpp"
++#include "steadyframe/pacer.hpp"
++#include "steadyframe/vblank.hpp"
++
++#include <algorithm>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#include <vulkan/vulkan_core.h>
++
++namespace mako::layer {
++
++    /// An owned copy of the present pNext structures an output may carry
++    /// after the application's present call returned. Single-swapchain
++    /// structures MAKO can copy exactly; anything else keeps the frame on the
++    /// synchronous path. The chain is linked when used, so the copy may move.
++    class DeferredPresentChain {
++    public:
++        [[nodiscard]] static std::optional<DeferredPresentChain> copy(const void* head) {
++            DeferredPresentChain chain;
++            for (auto* node = static_cast<const VkBaseInStructure*>(head); node; node = node->pNext) {
++                switch (node->sType) {
++                case VK_STRUCTURE_TYPE_PRESENT_ID_KHR: {
++                    const auto* id = reinterpret_cast<const VkPresentIdKHR*>(node);
++                    if (id->swapchainCount != 1 || chain.hasPresentId)
++                        return std::nullopt;
++                    chain.hasPresentId = true;
++                    chain.presentIdValue = id->pPresentIds ? id->pPresentIds[0] : 0;
++                    chain.presentIdNull = !id->pPresentIds;
++                    break;
++                }
++#if defined(VK_KHR_present_id2)
++                case VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR: {
++                    const auto* id = reinterpret_cast<const VkPresentId2KHR*>(node);
++                    if (id->swapchainCount != 1 || chain.hasPresentId2)
++                        return std::nullopt;
++                    chain.hasPresentId2 = true;
++                    chain.presentId2Value = id->pPresentIds ? id->pPresentIds[0] : 0;
++                    chain.presentId2Null = !id->pPresentIds;
++                    break;
++                }
++#endif
++                case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT: {
++                    const auto* fence = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(node);
++                    if (fence->swapchainCount != 1 || !fence->pFences || chain.hasFence)
++                        return std::nullopt;
++                    chain.hasFence = true;
++                    chain.fenceValue = fence->pFences[0];
++                    break;
++                }
++                case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT: {
++                    const auto* mode = reinterpret_cast<const VkSwapchainPresentModeInfoEXT*>(node);
++                    if (mode->swapchainCount != 1 || !mode->pPresentModes || chain.hasMode)
++                        return std::nullopt;
++                    chain.hasMode = true;
++                    chain.modeValue = mode->pPresentModes[0];
++                    break;
++                }
++                case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR: {
++                    const auto* regions = reinterpret_cast<const VkPresentRegionsKHR*>(node);
++                    if (regions->swapchainCount != 1 || chain.hasRegions)
++                        return std::nullopt;
++                    chain.hasRegions = true;
++                    chain.regionsNull = !regions->pRegions;
++                    if (regions->pRegions && regions->pRegions[0].pRectangles)
++                        chain.rectangles.assign(regions->pRegions[0].pRectangles,
++                            regions->pRegions[0].pRectangles + regions->pRegions[0].rectangleCount);
++                    break;
++                }
++                default:
++                    return std::nullopt;
++                }
++            }
++            return chain;
++        }
++
++        /// Link the copied structures (in a fixed order) and return the head.
++        [[nodiscard]] const void* link() {
++            const void* head = nullptr;
++            if (this->hasPresentId) {
++                this->presentId = {VK_STRUCTURE_TYPE_PRESENT_ID_KHR, head, 1,
++                    this->presentIdNull ? nullptr : &this->presentIdValue};
++                head = &this->presentId;
++            }
++#if defined(VK_KHR_present_id2)
++            if (this->hasPresentId2) {
++                this->presentId2 = {VK_STRUCTURE_TYPE_PRESENT_ID_2_KHR, head, 1,
++                    this->presentId2Null ? nullptr : &this->presentId2Value};
++                head = &this->presentId2;
++            }
++#endif
++            if (this->hasFence) {
++                this->fence = {VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, head, 1, &this->fenceValue};
++                head = &this->fence;
++            }
++            if (this->hasMode) {
++                this->mode = {VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT, head, 1, &this->modeValue};
++                head = &this->mode;
++            }
++            if (this->hasRegions) {
++                this->region = {static_cast<uint32_t>(this->rectangles.size()),
++                    this->rectangles.empty() ? nullptr : this->rectangles.data()};
++                this->regions = {VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, head, 1,
++                    this->regionsNull ? nullptr : &this->region};
++                head = &this->regions;
++            }
++            return head;
++        }
++
++    private:
++        bool hasPresentId{false}, presentIdNull{false};
++        uint64_t presentIdValue{0};
++        VkPresentIdKHR presentId{};
++#if defined(VK_KHR_present_id2)
++        bool hasPresentId2{false}, presentId2Null{false};
++        uint64_t presentId2Value{0};
++        VkPresentId2KHR presentId2{};
++#endif
++        bool hasFence{false};
++        VkFence fenceValue{VK_NULL_HANDLE};
++        VkSwapchainPresentFenceInfoEXT fence{};
++        bool hasMode{false};
++        VkPresentModeKHR modeValue{VK_PRESENT_MODE_FIFO_KHR};
++        VkSwapchainPresentModeInfoEXT mode{};
++        bool hasRegions{false}, regionsNull{false};
++        std::vector<VkRectLayerKHR> rectangles;
++        VkPresentRegionKHR region{};
++        VkPresentRegionsKHR regions{};
++    };
++
++    /// The measured interval between the game's real frames: the median of
++    /// the last eight, so one or two hitches cannot move it.
++    class OutputSourceInterval {
++    public:
++        using Clock = std::chrono::steady_clock;
++
++        void observe(const Clock::time_point cadence) {
++            const auto previous = std::exchange(this->last, cadence);
++            if (!previous || cadence <= *previous)
++                return;
++            const auto interval = cadence - *previous;
++            if (interval > std::chrono::milliseconds(250)) {  // a stall: start over
++                this->count = 0;
++                return;
++            }
++            this->samples[this->next] = interval;
++            this->next = (this->next + 1) % samples.size();
++            this->count = std::min(this->count + 1, samples.size());
++        }
++
++        [[nodiscard]] std::optional<Clock::duration> median() const {
++            if (this->count < samples.size())
++                return std::nullopt;
++            auto sorted = this->samples;
++            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
++            return sorted[sorted.size() / 2];
++        }
++
++        void reset() { *this = OutputSourceInterval{}; }
++
++    private:
++        std::optional<Clock::time_point> last;
++        std::array<Clock::duration, 8> samples{};
++        size_t next{0};
++        size_t count{0};
++    };
++
++    /// Target times of one real frame's outputs on a fixed grid. The real
++    /// frame is shown one source interval after it arrived, the generated
++    /// ones before it at even spacing: with 30 -> 60 the generated image one
++    /// output after arrival, the real one two. Arrival jitter only nudges the
++    /// grid (an eighth of the error per frame); a large change (hitch, menu,
++    /// new rate) starts it again. Without VRR the grid keeps a quarter of a
++    /// refresh after a refresh begins, as Steadyframe's pacer does.
++    class OutputClock {
++    public:
++        using Clock = std::chrono::steady_clock;
++        using TimePoint = Clock::time_point;
++
++        static constexpr Clock::duration minimumOutputInterval = std::chrono::microseconds(4167);
++        static constexpr double gridGain = 0.125;
++
++        struct Batch {
++            TimePoint first;
++            Clock::duration interval;
++            size_t count;
++            [[nodiscard]] TimePoint at(const size_t index) const {
++                return this->first + this->interval * static_cast<int64_t>(index);
++            }
++        };
++
++        enum class Event { None, Start, Rebase, Late };
++
++        /// `refresh` lines the grid up with the display (fixed refresh only).
++        [[nodiscard]] std::optional<Batch> schedule(const TimePoint cadence, const TimePoint now,
++                const Clock::duration sourceInterval, const size_t count,
++                const std::optional<steadyframe::Refresh>& refresh, Event* event = nullptr) {
++            if (event)
++                *event = Event::None;
++            if (count < 2 || sourceInterval <= Clock::duration::zero())
++                return std::nullopt;
++            const auto interval = sourceInterval / static_cast<int64_t>(count);
++            if (interval < minimumOutputInterval)
++                return std::nullopt;
++            const auto ideal = cadence + sourceInterval;
++            auto real = ideal;
++            const bool continuing = this->lastReal && this->lastCount == count &&
++                std::chrono::abs(sourceInterval - this->lastInterval) * 100 <= this->lastInterval;
++            if (continuing) {
++                const auto predicted = *this->lastReal + sourceInterval;
++                const auto error = ideal - predicted;
++                if (std::chrono::abs(error) * 2 <= interval) {
++                    // Lined up with the refreshes, the display owns the phase:
++                    // arrivals only pull once they are half a refresh away.
++                    auto pull = error;
++                    if (refresh) {
++                        const auto band = refresh->period / 2;
++                        pull = error > band ? error - band
++                            : error < -band ? error + band : Clock::duration::zero();
++                    }
++                    real = predicted + std::chrono::duration_cast<Clock::duration>(
++                        std::chrono::duration<double, Clock::period>(pull) * gridGain);
++                } else if (event) {
++                    *event = Event::Rebase;
++                }
++            } else if (event) {
++                *event = Event::Start;
++            }
++            if (refresh)
++                real += steadyframe::phase_correction(real, interval, *refresh);
++            auto first = real - interval * static_cast<int64_t>(count - 1);
++            // Never before the previous output plus half an interval, never in the past.
++            auto earliest = now;
++            if (this->lastReal)
++                earliest = std::max(earliest, *this->lastReal + interval / 2);
++            if (first < earliest) {
++                const auto shift = earliest - first;
++                first += shift;
++                real += shift;
++                if (event && *event == Event::None)
++                    *event = Event::Late;
++            }
++            this->lastReal = real;
++            this->lastInterval = sourceInterval;
++            this->lastCount = count;
++            return Batch{first, interval, count};
++        }
++
++        void reset() { *this = OutputClock{}; }
++
++    private:
++        std::optional<TimePoint> lastReal;
++        Clock::duration lastInterval{};
++        size_t lastCount{0};
++    };
++
++    /// One presentation thread per swapchain. Jobs are presented in order,
++    /// each at its target time, with the swapchain lock held.
++    class OutputWorker {
++    public:
++        using Clock = std::chrono::steady_clock;
++
++        struct Job {
++            Clock::time_point target;
++            const vk::Vulkan* vk{nullptr};
++            VkQueue queue{VK_NULL_HANDLE};
++            VkSwapchainKHR swapchain{VK_NULL_HANDLE};
++            uint32_t imageIndex{0};
++            VkSemaphore wait{VK_NULL_HANDLE};
++            std::optional<DeferredPresentChain> chain;
++            bool real{false};
++        };
++
++        /// Called on the worker thread with the swapchain lock held.
++        using PresentFunction = std::function<VkResult(Job&)>;
++
++        explicit OutputWorker(PresentFunction present);
++        ~OutputWorker();
++        OutputWorker(const OutputWorker&) = delete;
++        OutputWorker& operator=(const OutputWorker&) = delete;
++
++        /// Host access to the swapchain (acquire, present) must hold this.
++        [[nodiscard]] std::mutex& swapchainLock() { return this->wsi; }
++
++        /// Queue a batch. Thread start is lazy.
++        void submit(std::vector<Job>&& jobs);
++        /// Number of jobs not presented yet.
++        [[nodiscard]] size_t pending();
++        /// Wait until every queued job was presented at its target time.
++        void drain();
++        /// Present every queued job at once, then end the thread. Further
++        /// submissions are refused (the caller presents synchronously).
++        void stop();
++        [[nodiscard]] bool stopped();
++        /// Most severe present result since the last call: an error first,
++        /// else VK_SUBOPTIMAL_KHR, else VK_SUCCESS.
++        [[nodiscard]] VkResult takeResult();
++
++    private:
++        void run();
++        void report(Clock::time_point target, Clock::time_point presented, bool real);
++
++        PresentFunction present;
++        std::mutex wsi;
++        std::mutex mutex;
++        std::condition_variable wake;
++        std::condition_variable idle;
++        std::deque<Job> jobs;
++        bool busy{false};
++        bool flushing{false};
++        bool stopping{false};
++        bool ended{false};
++        VkResult result{VK_SUCCESS};
++        std::thread thread;
++
++        // Diagnostics (worker thread only).
++        struct Window {
++            Clock::time_point started{};
++            std::optional<Clock::time_point> lastPresent;
++            size_t outputs{0};
++            size_t late{0};
++            Clock::duration lateMax{};
++            Clock::duration intervalMin{Clock::duration::max()};
++            Clock::duration intervalMax{};
++            Clock::duration targetIntervalMin{Clock::duration::max()};
++            Clock::duration targetIntervalMax{};
++            std::optional<Clock::time_point> lastTarget;
++        } window;
++    };
++
++    /// The worker of a swapchain, for the application's acquire hook.
++    void registerOutputWorker(VkSwapchainKHR swapchain, std::shared_ptr<OutputWorker> worker);
++    void unregisterOutputWorker(VkSwapchainKHR swapchain);
++    [[nodiscard]] std::shared_ptr<OutputWorker> outputWorkerFor(VkSwapchainKHR swapchain);
++
++    /// Acquire with the swapchain lock while a worker may present: never block
++    /// inside the lock (the worker's present would wait behind it and the
++    /// image the acquire waits for may only be freed by that present), so
++    /// poll with a zero timeout and short sleeps until the caller's timeout.
++    template <typename Acquire>
++    VkResult acquireWithOutputWorker(OutputWorker* worker, const uint64_t timeout, Acquire&& acquire) {
++        if (!worker)
++            return acquire(timeout);
++        const auto started = std::chrono::steady_clock::now();
++        for (;;) {
++            VkResult result;
++            {
++                const std::lock_guard lock(worker->swapchainLock());
++                result = acquire(uint64_t{0});
++            }
++            if ((result != VK_NOT_READY && result != VK_TIMEOUT) || timeout == 0)
++                return result;
++            const auto elapsed = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - started).count());
++            if (timeout != UINT64_MAX && elapsed >= timeout)
++                return VK_TIMEOUT;
++            const uint64_t remaining = timeout == UINT64_MAX ? UINT64_MAX : timeout - elapsed;
++            std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(remaining, 200'000)));
++        }
++    }
++
++    /// Whether LS Deck's output worker may be used (LSDECK_OUTPUT_WORKER=0 turns it off).
++    [[nodiscard]] bool outputWorkerAllowed();
++
++}
 diff --git a/engine/mako-render/src/swapchain/present.cpp b/engine/mako-render/src/swapchain/present.cpp
-index 0bc933a..0752bb0 100644
+index 0bc933a..5de5b25 100644
 --- a/engine/mako-render/src/swapchain/present.cpp
 +++ b/engine/mako-render/src/swapchain/present.cpp
-@@ -72,7 +72,9 @@ namespace {
+@@ -21,6 +21,7 @@
+ #include <exception>
+ #include <iostream>
+ #include <locale>
++#include <mutex>
+ #include <optional>
+ #include <sstream>
+ #include <span>
+@@ -72,7 +73,9 @@ namespace {
  void Swapchain::PresentInvocation::waitForOutput(
          const DiagnosticsClock::time_point deadline) const {
      const auto waitStarted = startPresentDiagnostic();
@@ -5077,7 +6179,205 @@ index 0bc933a..0752bb0 100644
      // The old source-cap sleep preceded present diagnostics. Moving that
      // wait between outputs must not report intentional limiting as slow GPU
      // work or emit a slow-present record on every capped frame.
-@@ -466,7 +468,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -83,9 +86,31 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+         const VkQueue queue, const VkSwapchainKHR swapchain,
+         void* nextChain, const uint32_t imageIndex,
+         const std::span<const VkSemaphore> waitSemaphores) {
++    // Modified by lumen-tools (2026) for LS Deck: results of the outputs the worker presented
++    // since the last call. After an error the queue is emptied and this frame is presented
++    // synchronously, so the driver's own result for it reaches the game too.
++    VkResult deferred = VK_SUCCESS;
++    if (this->outputWorker) {
++        deferred = this->outputWorker->takeResult();
++        if (deferred < 0) {
++            this->outputWorker->drain();
++            const VkResult later = this->outputWorker->takeResult();
++            if (later < 0 && deferred >= 0)
++                deferred = later;
++        }
++    }
++    this->outputWorkerSuppressed = deferred < 0;
++    const auto combine = [deferred](const VkResult result) {
++        if (deferred < 0 && result >= 0)
++            return deferred;
++        if (deferred == VK_SUBOPTIMAL_KHR && result == VK_SUCCESS)
++            return deferred;
++        return result;
++    };
++
+     // Test recordings exist only in a launch armed with MAKO_RECORD_FRAMES.
+     if (!frameGenerationLayer || !FrameRecorder::launchSettings().armed)
+-        return this->presentFrame(vk, queue, swapchain, nextChain, imageIndex, waitSemaphores);
++        return combine(this->presentFrame(vk, queue, swapchain, nextChain, imageIndex, waitSemaphores));
+     if (!this->frameRecorder)
+         this->frameRecorder = std::make_unique<FrameRecorder>(FrameRecorder::launchSettings());
+     // The application renders the top-left application extent of the image.
+@@ -96,7 +121,163 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+     const auto waits = this->frameRecorder->observe(vk, queue, this->info.images.at(imageIndex),
+         this->info.format, this->info.colorSpace, recorded,
+         (this->info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0, waitSemaphores);
+-    return this->presentFrame(vk, queue, swapchain, nextChain, imageIndex, waits);
++    return combine(this->presentFrame(vk, queue, swapchain, nextChain, imageIndex, waits));
++}
++
++// Modified by lumen-tools (2026) for LS Deck: output worker (swapchain/output_worker.hpp).
++Swapchain::~Swapchain() {
++    this->stopOutputWorker();
++}
++
++void Swapchain::stopOutputWorker() noexcept {
++    this->outputWorkerRetired = true;
++    if (!this->outputWorker)
++        return;
++    try {
++        this->outputWorker->stop();
++    } catch (...) {}
++    unregisterOutputWorker(this->outputWorkerSwapchain);
++    this->outputWorker.reset();
++}
++
++void Swapchain::drainOutputWorker() {
++    if (this->outputWorker)
++        this->outputWorker->drain();
++}
++
++VkResult Swapchain::acquireGeneratedImage(const vk::Vulkan& vk, const VkSwapchainKHR swapchain,
++        const uint64_t timeout, const VkSemaphore semaphore, uint32_t* const imageIndex) {
++    return acquireWithOutputWorker(this->outputWorker.get(), timeout, [&](const uint64_t wait) {
++        return vk.df().AcquireNextImageKHR(vk.dev(), swapchain, wait, semaphore,
++            VK_NULL_HANDLE, imageIndex);
++    });
++}
++
++VkResult Swapchain::presentDeferredOutput(OutputWorker::Job& job) {
++    const VkSemaphore wait = job.wait;
++    const VkPresentInfoKHR presentInfo{
++        .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
++        .pNext = job.chain ? job.chain->link() : nullptr,
++        .waitSemaphoreCount = wait != VK_NULL_HANDLE ? 1U : 0U,
++        .pWaitSemaphores = &wait,
++        .swapchainCount = 1,
++        .pSwapchains = &job.swapchain,
++        .pImageIndices = &job.imageIndex,
++    };
++    return this->lowerPresentWithRetirementFence(*job.vk, job.queue, presentInfo).result;
++}
++
++void Swapchain::queueDeferredOutput(const PresentInvocation& invocation, const size_t output,
++        const uint32_t imageIndex, const VkSemaphore wait, const void* nextChain, const bool real) {
++    auto chain = nextChain ? DeferredPresentChain::copy(nextChain) : std::nullopt;
++    if (nextChain && !chain)  // planDeferredOutputs proved the chain copyable
++        throw ls::vulkan_error(VK_ERROR_UNKNOWN, "LS Deck output worker: present chain changed");
++    invocation.deferredJobs->push_back(OutputWorker::Job{
++        .target = invocation.deferredOutputs->at(std::min(output, invocation.deferredOutputs->count - 1)),
++        .vk = &invocation.vk,
++        .queue = invocation.queue,
++        .swapchain = invocation.swapchain,
++        .imageIndex = imageIndex,
++        .wait = wait,
++        .chain = std::move(chain),
++        .real = real,
++    });
++}
++
++namespace {
++    std::optional<steadyframe::Refresh> displayRefresh() {
++        static std::mutex lock;
++        static steadyframe::DrmRefresh reader;
++        const std::lock_guard guard(lock);
++        steadyframe::Refresh refresh;
++        if (!reader.read(refresh))
++            return std::nullopt;
++        return refresh;
++    }
++}
++
++void Swapchain::noteOutputWorkerState(const bool engaged, const char* reason) {
++    if (engaged == this->outputWorkerEngaged &&
++            (engaged || std::string_view(reason) == this->outputWorkerReason))
++        return;
++    this->outputWorkerEngaged = engaged;
++    this->outputWorkerReason = reason;
++    const bool announce = engaged && !this->outputWorkerAnnounced;
++    this->outputWorkerAnnounced = this->outputWorkerAnnounced || engaged;
++    if (announce || presentDiagnosticsEnabled()) {
++        std::cerr << "MAKO Renderer: LS Deck output worker: context=" << this->diagnosticsState.contextId
++                  << " state=" << (engaged ? "engaged" : "synchronous")
++                  << " reason=" << reason << '\n';
++    }
++}
++
++std::optional<OutputClock::Batch> Swapchain::planDeferredOutputs(
++        const PresentationFramePlan& plan, const void* lowerNextChain,
++        const bool compositorOutputTiming, const bool orderedAcquireRecoveryProbe,
++        const double baseFpsCap, const bool sourceDeadlinePreparation,
++        const DiagnosticsClock::time_point cadence) {
++    const auto release = [this](const char* reason) -> std::optional<OutputClock::Batch> {
++        this->outputClock.reset();
++        this->noteOutputWorkerState(false, reason);
++        return std::nullopt;
++    };
++    if (!frameGenerationLayer || !outputWorkerAllowed())
++        return release("disabled");
++    if (this->outputWorkerRetired)
++        return release("swapchain-retired");
++    if (this->outputWorkerSuppressed)
++        return release("present-result");
++    if (this->profile.adaptive)
++        return release("adaptive");
++    if (!this->privateOrderedTransport || this->info.presentMode != VK_PRESENT_MODE_FIFO_KHR ||
++            this->info.gamescopeScalingSurface)
++        return release("transport");
++    if (compositorOutputTiming || hasPresentTiming(lowerNextChain))
++        return release("present-timing");
++    if (this->info.applicationAcquireWindow || this->frameRecorder)
++        return release("acquire-window");
++    if (orderedAcquireRecoveryProbe || this->recoveryState.orderedAcquireRecovery.active() ||
++            this->recoveryState.generatedImageAdmission.underPressure())
++        return release("recovery");
++    if (plan.historyWarmupActive || plan.scheduledGeneratedFrames.empty() ||
++            plan.scheduledGeneratedFrames.size() != plan.requestedGeneratedFrames.size())
++        return release("partial-batch");
++    if (this->liveProfileResourceRecreation.armed())
++        return release("recreation-pending");
++    if (!DeferredPresentChain::copy(lowerNextChain))
++        return release("present-chain");
++    // The measured cadence first: the cap's pacer nudges its deadlines toward the
++    // refreshes, so the real interval can differ slightly from 1 / cap.
++    auto sourceInterval = this->outputSourceInterval.median();
++    if (!sourceInterval && baseFpsCap > 0.0 && sourceDeadlinePreparation)
++        sourceInterval = std::chrono::duration_cast<DiagnosticsClock::duration>(
++            std::chrono::duration<double>(1.0 / baseFpsCap));
++    if (!sourceInterval)
++        return release("measuring");
++    const auto refresh = this->gamescopePresentationFeedback.variableRefreshRequested()
++        ? std::nullopt : displayRefresh();
++    OutputClock::Event event{};
++    const auto batch = this->outputClock.schedule(cadence, DiagnosticsClock::now(), *sourceInterval,
++        plan.scheduledGeneratedFrames.size() + 1, refresh, &event);
++    if (!batch)
++        return release("output-rate");
++    this->noteOutputWorkerState(true, "fixed");
++    if (event != OutputClock::Event::None && presentDiagnosticsEnabled()) {
++        std::ostringstream line;
++        line.imbue(std::locale::classic());
++        line << "MAKO Renderer: present diagnostics: operation=lsdeck-output-grid"
++             << " context=" << this->diagnosticsState.contextId
++             << " event=" << (event == OutputClock::Event::Start ? "start"
++                : event == OutputClock::Event::Rebase ? "rebase" : "late")
++             << " source_interval_ms=" << std::chrono::duration<double, std::milli>(*sourceInterval).count()
++             << " output_interval_ms=" << std::chrono::duration<double, std::milli>(batch->interval).count()
++             << " outputs=" << batch->count
++             << " lead_ms=" << std::chrono::duration<double, std::milli>(batch->first - cadence).count()
++             << " vblank_aligned=" << (refresh ? 1 : 0)
++             << " frame=" << this->frameState.realFrameIndex << '\n';
++        std::cerr << line.str();
++    }
++    return batch;
+ }
+ 
+ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -466,7 +647,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
      if (!sourceDeadlinePacing)
          this->realFramePacer.resetOutputs();
      if (!sourceDeadlinePreparation && limiterDeadline > limiterArrival)
@@ -5086,7 +6386,7 @@ index 0bc933a..0752bb0 100644
      // Output deadlines may put the last image before the cap boundary. Keep
      // the existing application-return deadline on every exit, including
      // fallback and exception paths, without adding another frame of latency.
-@@ -474,7 +476,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -474,7 +655,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          std::optional<DiagnosticsClock::time_point> deadline;
          ~SourceCapCompletion() {
              if (deadline)
@@ -5095,7 +6395,15 @@ index 0bc933a..0752bb0 100644
          }
      } sourceCapCompletion{sourceDeadlinePreparation
          ? std::optional{limiterDeadline} : std::nullopt};
-@@ -498,6 +500,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -485,6 +666,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+     // slack; control returns to the game no earlier than that same deadline.
+     const auto cadenceNow = sourceDeadlinePreparation
+         ? std::max(limiterDeadline, presentNow) : presentNow;
++    this->outputSourceInterval.observe(cadenceNow);  // lumen-tools: LS Deck output worker
+     PresentInvocation invocation{
+         .vk = vk,
+         .queue = queue,
+@@ -498,6 +680,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
              ? std::optional{limiterDeadline} : std::nullopt,
      };
      this->recordPresentCadence(cadenceNow);
@@ -5108,7 +6416,7 @@ index 0bc933a..0752bb0 100644
      // Observe every real present, including native ones, so the spacing
      // baseline and its slowdown guard see the application's own cadence.
      logSourceIntervalSpacing(this->diagnosticsState.contextId,
-@@ -505,12 +513,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -505,12 +693,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          this->sourceIntervalSpacing.observe(cadenceNow,
              !sourceDeadlinePreparation && !this->steamMenuSuspended &&
              !this->recoveryState.orderedAcquireRecovery.active() &&
@@ -5126,7 +6434,41 @@ index 0bc933a..0752bb0 100644
  
      if (std::exchange(this->replacementWsiPrimePending, false)) {
          if (presentDiagnosticsEnabled()) {
-@@ -912,8 +920,13 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -889,7 +1077,32 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+     plan.submitSourceCopyDuration = finishPresentDiagnostic(
+         sourceCopyStarted
+     );
+-    if (sourceDeadlinePacing && !plan.historyWarmupActive &&
++    // Modified by lumen-tools (2026) for LS Deck: the output worker presents this frame's
++    // outputs at fixed target times; this call returns without waiting for them.
++    std::vector<OutputWorker::Job> deferredJobs;
++    const auto deferredOutputs = bypassGeneratedFrames ? std::nullopt
++        : this->planDeferredOutputs(plan, lowerNextChain, compositorOutputTiming,
++            orderedAcquireRecoveryProbe, baseFpsCap, sourceDeadlinePreparation, cadenceNow);
++    if (deferredOutputs) {
++        this->realFramePacer.resetOutputs();
++        invocation.pacedOutputs.reset();
++        invocation.originalPresentDeadline.reset();
++        invocation.deferredOutputs = deferredOutputs;
++        invocation.deferredJobs = &deferredJobs;
++        if (!this->outputWorker) {
++            this->outputWorker = std::make_shared<OutputWorker>(
++                [this](OutputWorker::Job& job) { return this->presentDeferredOutput(job); });
++            this->outputWorkerSwapchain = swapchain;
++            registerOutputWorker(swapchain, this->outputWorker);
++        }
++        // The binary semaphores of this batch come from a ring several
++        // batches long: never let the worker hold more than the last one.
++        if (this->outputWorker->pending() > deferredOutputs->count)
++            this->outputWorker->drain();
++        // The game's image reaches the driver later; this present proves no
++        // retirement fence for live recreation (recreation keeps frames synchronous).
++        this->lastLowerPresentRetirementProtected = false;
++    } else if (sourceDeadlinePacing && !plan.historyWarmupActive &&
+             (this->profile.adaptive || plan.scheduledGeneratedFrames.size() ==
+                 this->configuredFixedGeneratedFrames) &&
+             plan.scheduledGeneratedFrames.size() ==
+@@ -912,8 +1125,13 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          // timestamps its plan already spaced across this source interval.
          if (!plan.historyWarmupActive && plan.scheduledGeneratedFrames.size() ==
                  plan.requestedGeneratedFrames.size()) {
@@ -5142,6 +6484,203 @@ index 0bc933a..0752bb0 100644
              if (invocation.pacedOutputs)
                  invocation.originalPresentDeadline = invocation.pacedOutputs->at(
                      invocation.pacedOutputs->count - 1);
+@@ -922,6 +1140,19 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+     if (bypassGeneratedFrames)
+         return this->presentHistoryOnly(invocation, plan);
+     this->bridgeOutputBatchSize = plan.scheduledGeneratedFrames.size() + 1;
++    // Hand the queued outputs to the worker on every exit, exceptions
++    // included: their images are acquired and must reach the driver.
++    struct DeferredSubmit {
++        OutputWorker* worker;
++        std::vector<OutputWorker::Job>& jobs;
++        ~DeferredSubmit() {
++            if (this->worker && !this->jobs.empty()) {
++                try {
++                    this->worker->submit(std::move(this->jobs));
++                } catch (...) {}
++            }
++        }
++    } deferredSubmit{deferredOutputs ? this->outputWorker.get() : nullptr, deferredJobs};
+     return this->presentGeneratedFrames(
+         invocation, plan, gamescopeHdrTransport
+     );
+diff --git a/engine/mako-render/src/swapchain/present/admission.cpp b/engine/mako-render/src/swapchain/present/admission.cpp
+index c53f7fc..e90d74d 100644
+--- a/engine/mako-render/src/swapchain/present/admission.cpp
++++ b/engine/mako-render/src/swapchain/present/admission.cpp
+@@ -468,10 +468,11 @@ void Swapchain::preacquireGeneratedImages(
+     for (size_t i = 0; i < plan.requestedGeneratedFrames.size(); ++i) {
+         uint32_t acquiredImage{};
+         const auto acquireStarted = startPresentDiagnostic();
+-        lastAcquireResult = invocation.vk.df().AcquireNextImageKHR(
+-            invocation.vk.dev(), invocation.swapchain,
++        // lumen-tools: LS Deck output worker; the swapchain lock is held per attempt.
++        lastAcquireResult = this->acquireGeneratedImage(
++            invocation.vk, invocation.swapchain,
+             acquireTimeout,
+-            this->passes.at(i).acquireSemaphore.handle(), VK_NULL_HANDLE,
++            this->passes.at(i).acquireSemaphore.handle(),
+             &acquiredImage
+         );
+         plan.preacquireDuration += finishPresentDiagnostic(acquireStarted);
+diff --git a/engine/mako-render/src/swapchain/present/generated_frames.cpp b/engine/mako-render/src/swapchain/present/generated_frames.cpp
+index 9ccbe22..505f53e 100644
+--- a/engine/mako-render/src/swapchain/present/generated_frames.cpp
++++ b/engine/mako-render/src/swapchain/present/generated_frames.cpp
+@@ -186,10 +186,11 @@ VkResult Swapchain::presentGeneratedFrames(
+                 result = VK_TIMEOUT;
+                 acquireDeadlineExceeded = true;
+             } else {
+-                result = invocation.vk.df().AcquireNextImageKHR(
+-                    invocation.vk.dev(), invocation.swapchain,
++                // lumen-tools: LS Deck output worker; the swapchain lock is held per attempt.
++                result = this->acquireGeneratedImage(
++                    invocation.vk, invocation.swapchain,
+                     acquireTimeout, pass.acquireSemaphore.handle(),
+-                    VK_NULL_HANDLE, &acquiredImageIndex
++                    &acquiredImageIndex
+                 );
+             }
+             const auto acquireDuration =
+@@ -455,14 +456,22 @@ VkResult Swapchain::presentGeneratedFrames(
+             .pSwapchains = &invocation.swapchain,
+             .pImageIndices = &acquiredImageIndex,
+         };
+-        if (invocation.pacedOutputs)
++        if (invocation.deferredOutputs) {
++            // Modified by lumen-tools (2026) for LS Deck: the output worker presents it.
++        } else if (invocation.pacedOutputs)
+             invocation.waitForOutput(invocation.pacedOutputs->at(i));
+         else if (invocation.originalPresentDeadline)
+             invocation.waitForOutput(*invocation.originalPresentDeadline);
+         const auto generatedPresentStarted = startPresentDiagnostic();
+-        result = this->queuePresentWithRetirementFence(
+-            invocation.vk, invocation.queue, presentInfo
+-        );
++        if (invocation.deferredOutputs) {
++            this->queueDeferredOutput(invocation, i, acquiredImageIndex,
++                postCopy.first.handle(), presentInfo.pNext, false);
++            result = VK_SUCCESS;
++        } else {
++            result = this->queuePresentWithRetirementFence(
++                invocation.vk, invocation.queue, presentInfo
++            );
++        }
+         const auto oneGeneratedPresentDuration = finishPresentDiagnostic(
+             generatedPresentStarted
+         );
+diff --git a/engine/mako-render/src/swapchain/present/real_frames.cpp b/engine/mako-render/src/swapchain/present/real_frames.cpp
+index 2bae9b1..122b5ec 100644
+--- a/engine/mako-render/src/swapchain/present/real_frames.cpp
++++ b/engine/mako-render/src/swapchain/present/real_frames.cpp
+@@ -229,6 +229,15 @@ VkResult Swapchain::presentOriginalImage(
+             std::nullopt, std::nullopt, invocation.imageIndex
+         );
+     }
++    if (invocation.deferredOutputs) {
++        // Modified by lumen-tools (2026) for LS Deck: the output worker presents the game's
++        // image last in this frame's batch; its result reaches the game's next present.
++        this->queueDeferredOutput(invocation, invocation.deferredOutputs->count - 1,
++            invocation.imageIndex, presentWaitSemaphore, nextChain, true);
++        if (duration)
++            *duration = {};
++        return VK_SUCCESS;
++    }
+     const VkPresentInfoKHR presentInfo{
+         .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+         .pNext = nextChain,
+diff --git a/engine/mako-render/src/swapchain/present/retirement.cpp b/engine/mako-render/src/swapchain/present/retirement.cpp
+index 50741ca..97568e7 100644
+--- a/engine/mako-render/src/swapchain/present/retirement.cpp
++++ b/engine/mako-render/src/swapchain/present/retirement.cpp
+@@ -38,6 +38,9 @@ using namespace mako::layer::present_detail;
+ VkResult Swapchain::queuePresentWithRetirementFence(
+         const vk::Vulkan& vk, const VkQueue queue,
+         const VkPresentInfoKHR& incomingPresentInfo) {
++    // Modified by lumen-tools (2026) for LS Deck: a synchronous present follows
++    // every output the worker still holds.
++    this->drainOutputWorker();
+     VkPresentInfoKHR presentInfo = incomingPresentInfo;
+     // Use qualified scheduler state, not this frame's batch size: occasional
+     // real-only turns must not release Fractional output timing.
+@@ -149,10 +152,22 @@ VkResult Swapchain::queuePresentWithRetirementFence(
+                     queue, presentInfo, prepared);
+         }
+     }
++    std::unique_lock<std::mutex> wsiLock;
++    if (this->outputWorker)
++        wsiLock = std::unique_lock(this->outputWorker->swapchainLock());
++    const auto outcome = this->lowerPresentWithRetirementFence(vk, queue, presentInfo);
++    this->lastLowerPresentRetirementProtected = outcome.retirementProtected;
++    return outcome.result;
++}
++
++// Modified by lumen-tools (2026) for LS Deck: split from queuePresentWithRetirementFence so
++// the output worker presents through the same retirement fences.
++Swapchain::LowerPresentOutcome Swapchain::lowerPresentWithRetirementFence(
++        const vk::Vulkan& vk, const VkQueue queue, const VkPresentInfoKHR& presentInfo) {
+     if (this->presentRetirementFences.empty() ||
+             presentInfo.swapchainCount != 1 ||
+             !presentInfo.pImageIndices) {
+-        return vk.df().QueuePresentKHR(queue, &presentInfo);
++        return {vk.df().QueuePresentKHR(queue, &presentInfo), false};
+     }
+ 
+     if (const auto* upstreamFence =
+@@ -169,15 +184,13 @@ VkResult Swapchain::queuePresentWithRetirementFence(
+             this->externalPresentFenceLogged = true;
+         }
+         const auto result = vk.df().QueuePresentKHR(queue, &presentInfo);
+-        this->lastLowerPresentRetirementProtected =
+-            upstreamPresentFenceProtectsSwapchain(upstreamFence) &&
+-            presentFenceWillSignal(result);
+-        return result;
++        return {result, upstreamPresentFenceProtectsSwapchain(upstreamFence) &&
++            presentFenceWillSignal(result)};
+     }
+ 
+     const uint32_t imageIndex = presentInfo.pImageIndices[0];
+     if (imageIndex >= this->presentRetirementFences.size())
+-        return vk.df().QueuePresentKHR(queue, &presentInfo);
++        return {vk.df().QueuePresentKHR(queue, &presentInfo), false};
+ 
+     auto& slot = this->presentRetirementFences.at(imageIndex);
+     try {
+@@ -189,7 +202,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
+                                  "this present will not trigger live recreation\n";
+                     this->presentRetirementBusyLogged = true;
+                 }
+-                return vk.df().QueuePresentKHR(queue, &presentInfo);
++                return {vk.df().QueuePresentKHR(queue, &presentInfo), false};
+             }
+             slot.associated = false;
+         }
+@@ -199,7 +212,7 @@ VkResult Swapchain::queuePresentWithRetirementFence(
+         std::cerr << "MAKO Renderer: presentation retirement fence preparation "
+                      "failed; this present will not trigger live recreation: "
+                   << error.what() << '\n';
+-        return vk.df().QueuePresentKHR(queue, &presentInfo);
++        return {vk.df().QueuePresentKHR(queue, &presentInfo), false};
+     }
+ 
+     const VkFence fence = slot.fence.handle();
+@@ -214,14 +227,14 @@ VkResult Swapchain::queuePresentWithRetirementFence(
+     const auto result = vk.df().QueuePresentKHR(queue, &protectedPresentInfo);
+     slot.used = true;
+     slot.associated = presentFenceWillSignal(result);
+-    this->lastLowerPresentRetirementProtected = slot.associated;
+     if (slot.associated)
+         this->presentRetirementBusyLogged = false;
+-    return result;
++    return {result, slot.associated};
+ }
+ 
+ bool Swapchain::waitForPresentRetirement(
+         const vk::Vulkan& vk, const uint64_t timeoutNs) {
++    this->stopOutputWorker();  // lumen-tools: every queued output first
+     const auto started = std::chrono::steady_clock::now();
+     for (auto& slot : this->presentRetirementFences) {
+         if (!slot.associated)
 diff --git a/engine/mako-render/src/swapchain/profile.cpp b/engine/mako-render/src/swapchain/profile.cpp
 index 0ce6ce0..d6decf1 100644
 --- a/engine/mako-render/src/swapchain/profile.cpp
@@ -5206,10 +6745,37 @@ index cbcb330..9a31f2d 100644
 +    } catch (...) {}
  }
 diff --git a/engine/mako-render/src/swapchain/swapchain.hpp b/engine/mako-render/src/swapchain/swapchain.hpp
-index 5171854..8ba754f 100644
+index 5171854..b7f0711 100644
 --- a/engine/mako-render/src/swapchain/swapchain.hpp
 +++ b/engine/mako-render/src/swapchain/swapchain.hpp
-@@ -278,6 +278,10 @@ namespace mako::layer {
+@@ -25,6 +25,7 @@
+ #include "spatial_command_recording.hpp"
+ #include "present_timing.hpp"
+ #include "frame_recorder.hpp"
++#include "swapchain/output_worker.hpp"
+ 
+ #include <array>
+ #include <chrono>
+@@ -163,6 +164,18 @@ namespace mako::layer {
+             GamescopePresentationFeedback gamescopePresentationFeedback,
+             uint64_t runtimeStateRevision,
+             bool swapchainMaintenance1Enabled);
++        // Modified by lumen-tools (2026) for LS Deck: the output worker presents for this
++        // context, so it is stopped before the context is destroyed. A context is moved
++        // only after stopOutputWorker() (Root::takeSwapchainContext).
++        ~Swapchain();
++        Swapchain(Swapchain&&) = default;
++        Swapchain& operator=(Swapchain&&) = default;
++        Swapchain(const Swapchain&) = delete;
++        Swapchain& operator=(const Swapchain&) = delete;
++
++        /// LS Deck: present every queued output at once and end the output
++        /// worker for good (swapchain retired, destroyed or moved).
++        void stopOutputWorker() noexcept;
+ 
+         [[nodiscard]] bool needsGpuLoadMonitor() const {
+             return this->profile.gpu_headroom_percent > 0 &&
+@@ -278,6 +291,10 @@ namespace mako::layer {
          GamescopeFocusFeedback gamescopeFocus;
          GenerationPolicyResetGate generationPolicyResetGate;
          bool steamMenuSuspended{false};
@@ -5220,6 +6786,70 @@ index 5171854..8ba754f 100644
          bool gamescopeFocusInitialized{false};
          uint64_t lastFocusReturnSequence{0};
          std::optional<bool> lastReportedGameFocus;
+@@ -311,6 +328,10 @@ namespace mako::layer {
+             std::optional<std::chrono::steady_clock::time_point>
+                 originalPresentDeadline;
+             std::optional<RealFramePacer::OutputBatch> pacedOutputs;
++            // LS Deck output worker: when set, the outputs of this frame are
++            // queued (collected in deferredJobs) instead of presented here.
++            std::optional<OutputClock::Batch> deferredOutputs;
++            std::vector<OutputWorker::Job>* deferredJobs{nullptr};
+ 
+             void waitForOutput(std::chrono::steady_clock::time_point deadline) const;
+         };
+@@ -563,6 +584,17 @@ namespace mako::layer {
+         ls::GameConf profile;
+         SwapchainInfo info;
+ 
++        // LS Deck output worker. Declared last: destroyed first.
++        OutputClock outputClock;
++        OutputSourceInterval outputSourceInterval;
++        bool outputWorkerRetired{false};
++        bool outputWorkerSuppressed{false};
++        bool outputWorkerEngaged{false};
++        bool outputWorkerAnnounced{false};
++        const char* outputWorkerReason{""};
++        VkSwapchainKHR outputWorkerSwapchain{VK_NULL_HANDLE};
++        std::shared_ptr<OutputWorker> outputWorker;
++
+         [[nodiscard]] bool applyPendingColorPipeline(const vk::Vulkan& vk);
+         [[nodiscard]] bool applyPendingFrameGenerationResources(
+             const vk::Vulkan& vk);
+@@ -666,6 +698,34 @@ namespace mako::layer {
+         [[nodiscard]] VkResult queuePresentWithRetirementFence(
+             const vk::Vulkan& vk, VkQueue queue,
+             const VkPresentInfoKHR& presentInfo);
++        // LS Deck output worker.
++        struct LowerPresentOutcome {
++            VkResult result{VK_SUCCESS};
++            bool retirementProtected{false};
++        };
++        /// The lower present with MAKO's maintenance1 retirement fence; the
++        /// caller holds the swapchain lock when a worker exists.
++        [[nodiscard]] LowerPresentOutcome lowerPresentWithRetirementFence(
++            const vk::Vulkan& vk, VkQueue queue, const VkPresentInfoKHR& presentInfo);
++        /// Worker thread: one queued output.
++        [[nodiscard]] VkResult presentDeferredOutput(OutputWorker::Job& job);
++        /// Wait until the worker presented every queued output.
++        void drainOutputWorker();
++        /// MAKO's own acquire of a generated image on this swapchain.
++        [[nodiscard]] VkResult acquireGeneratedImage(const vk::Vulkan& vk,
++            VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
++            uint32_t* imageIndex);
++        /// Queue one output when the invocation is deferred.
++        void queueDeferredOutput(const PresentInvocation& invocation, size_t output,
++            uint32_t imageIndex, VkSemaphore wait, const void* nextChain, bool real);
++        /// Target times for this frame's outputs when the worker may present
++        /// them, else nothing (the frame stays synchronous).
++        [[nodiscard]] std::optional<OutputClock::Batch> planDeferredOutputs(
++            const PresentationFramePlan& plan, const void* lowerNextChain,
++            bool compositorOutputTiming, bool orderedAcquireRecoveryProbe,
++            double baseFpsCap, bool sourceDeadlinePreparation,
++            std::chrono::steady_clock::time_point cadence);
++        void noteOutputWorkerState(bool engaged, const char* reason);
+         VkResult retireAcquiredImagesAndPresent(const vk::Vulkan& vk,
+             VkQueue queue, VkSwapchainKHR swapchain, const void* nextChain,
+             uint32_t originalImageIndex,
 diff --git a/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp b/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp
 index 2f3da77..89f8f34 100644
 --- a/engine/mako-render/tests/gamescope_scaling_surface_tests.cpp
@@ -5349,6 +6979,366 @@ index 645e0fe..5955399 100644
                  feedbackImageCount = args[0].u;
                  feedbackColorSpace = args[2].u;
                  feedbackEngine = args[6].s;
+diff --git a/engine/mako-render/tests/lsdeck_output_worker_tests.cpp b/engine/mako-render/tests/lsdeck_output_worker_tests.cpp
+new file mode 100644
+index 0000000..d4ed12d
+--- /dev/null
++++ b/engine/mako-render/tests/lsdeck_output_worker_tests.cpp
+@@ -0,0 +1,354 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++// Modified by lumen-tools (2026) for LS Deck: added file. Tests of the output worker, its grid,
++// the deferred present chain and the queue locks, without a GPU.
++
++#include "queue_sync.hpp"
++#include "swapchain/output_worker.hpp"
++
++#include <atomic>
++#include <chrono>
++#include <cmath>
++#include <cstdlib>
++#include <cstring>
++#include <iostream>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++using namespace mako::layer;
++using Clock = std::chrono::steady_clock;
++using namespace std::chrono_literals;
++
++namespace {
++    int failures = 0;
++    void expect(const bool condition, const char* message) {
++        if (!condition) {
++            std::cerr << "FAIL: " << message << '\n';
++            failures++;
++        }
++    }
++    double ms(const Clock::duration d) { return std::chrono::duration<double, std::milli>(d).count(); }
++
++    void gridKeepsEvenSpacingUnderJitter() {
++        OutputClock clock;
++        const auto source = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 30.0));
++        auto t = Clock::now();
++        std::vector<Clock::time_point> targets;
++        uint32_t seed = 1;
++        for (int frame = 0; frame < 200; ++frame) {
++            seed = seed * 1103515245 + 12345;
++            const auto jitter = std::chrono::microseconds(static_cast<int>(seed % 2000) - 1000);
++            const auto cadence = t + jitter;
++            const auto batch = clock.schedule(cadence, cadence, source, 2, std::nullopt);
++            expect(batch.has_value(), "grid schedules a 30x2 batch");
++            if (!batch)
++                return;
++            expect(batch->count == 2, "two outputs");
++            targets.push_back(batch->at(0));
++            targets.push_back(batch->at(1));
++            t += source;
++        }
++        double worst = 0;
++        for (size_t i = 40; i + 1 < targets.size(); ++i)
++            worst = std::max(worst, std::fabs(ms(targets[i + 1] - targets[i]) - 16.6667));
++        std::cout << "grid: worst output interval error with +-1 ms arrival jitter: " << worst << " ms\n";
++        expect(worst < 0.35, "jitter is filtered to well below 1 ms per output");
++    }
++
++    void gridRealFrameOneSourceIntervalLater() {
++        OutputClock clock;
++        const auto source = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 30.0));
++        const auto cadence = Clock::now();
++        OutputClock::Event event{};
++        const auto batch = clock.schedule(cadence, cadence, source, 2, std::nullopt, &event);
++        expect(batch && event == OutputClock::Event::Start, "first batch starts the grid");
++        expect(batch && std::fabs(ms(batch->at(1) - cadence) - 33.333) < 0.01, "real frame one source interval later");
++        expect(batch && std::fabs(ms(batch->at(0) - cadence) - 16.667) < 0.01, "generated frame one output later");
++        // A hitch of 20 ms moves the grid at once.
++        const auto late = clock.schedule(cadence + source + 20ms, cadence + source + 20ms, source, 2, std::nullopt, &event);
++        expect(late && event == OutputClock::Event::Rebase, "a large arrival change rebases");
++        expect(late && std::fabs(ms(late->at(1) - (cadence + source + 20ms)) - 33.333) < 0.01, "rebased to the new arrival");
++    }
++
++    void gridNeverGoesBackwards() {
++        OutputClock clock;
++        const auto source = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 30.0));
++        const auto cadence = Clock::now();
++        const auto first = clock.schedule(cadence, cadence, source, 2, std::nullopt);
++        // The next frame arrives far too early (a fast frame after a slow one).
++        const auto early = clock.schedule(cadence + 5ms, cadence + 5ms, source, 2, std::nullopt);
++        expect(first && early && early->at(0) >= first->at(1) + first->interval / 2,
++            "outputs stay in order and at least half an interval apart");
++    }
++
++    void gridLinesUpWithFixedRefresh() {
++        OutputClock clock;
++        const auto source = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 30.0));
++        const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / 120.0));
++        const auto base = Clock::now();
++        const steadyframe::Refresh refresh{base, period};
++        auto t = base + 3ms;  // phase 0.36 of a refresh at first
++        double phase = 0;
++        for (int frame = 0; frame < 120; ++frame) {
++            const auto batch = clock.schedule(t, t, source, 2, refresh);
++            if (!batch)
++                break;
++            const double p = std::fmod(ms(batch->at(1) - base), ms(period)) / ms(period);
++            phase = p < 0 ? p + 1 : p;
++            t += source;
++        }
++        std::cout << "grid: refresh phase after 120 frames: " << phase << '\n';
++        expect(std::fabs(phase - 0.25) < 0.03, "outputs settle a quarter refresh after a refresh begins");
++    }
++
++    void chainCopiesAndRejects() {
++        uint64_t id = 42;
++        VkFence fenceHandle = reinterpret_cast<VkFence>(uintptr_t{0x1234});
++        VkRectLayerKHR rects[2] = {{{1, 2}, {3, 4}, 0}, {{5, 6}, {7, 8}, 0}};
++        VkPresentRegionKHR region{2, rects};
++        VkPresentRegionsKHR regions{VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR, nullptr, 1, &region};
++        VkSwapchainPresentFenceInfoEXT fence{VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT, &regions, 1, &fenceHandle};
++        VkPresentIdKHR presentId{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, &fence, 1, &id};
++        auto copy = DeferredPresentChain::copy(&presentId);
++        expect(copy.has_value(), "known structures are copied");
++        // The originals go away (the application's present returned).
++        id = 0;
++        fenceHandle = VK_NULL_HANDLE;
++        rects[0].offset.x = 99;
++        auto moved = std::move(*copy);
++        const void* head = moved.link();
++        bool sawId = false, sawFence = false, sawRegions = false;
++        for (auto* node = static_cast<const VkBaseInStructure*>(head); node; node = node->pNext) {
++            if (node->sType == VK_STRUCTURE_TYPE_PRESENT_ID_KHR)
++                sawId = reinterpret_cast<const VkPresentIdKHR*>(node)->pPresentIds[0] == 42;
++            if (node->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT)
++                sawFence = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(node)->pFences[0] ==
++                    reinterpret_cast<VkFence>(uintptr_t{0x1234});
++            if (node->sType == VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR) {
++                const auto* r = reinterpret_cast<const VkPresentRegionsKHR*>(node);
++                sawRegions = r->pRegions[0].rectangleCount == 2 && r->pRegions[0].pRectangles[0].offset.x == 1 &&
++                    r->pRegions[0].pRectangles[1].extent.height == 8;
++            }
++        }
++        expect(sawId && sawFence && sawRegions, "copied values survive the original and a move");
++        VkFrameBoundaryEXT boundary{};
++        boundary.sType = VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT;
++        expect(!DeferredPresentChain::copy(&boundary), "unknown structures keep the frame synchronous");
++        uint64_t ids[2] = {1, 2};
++        VkPresentIdKHR two{VK_STRUCTURE_TYPE_PRESENT_ID_KHR, nullptr, 2, ids};
++        expect(!DeferredPresentChain::copy(&two), "multi-swapchain structures are refused");
++        expect(DeferredPresentChain::copy(nullptr).has_value(), "an empty chain is fine");
++    }
++
++    void workerPresentsInOrderAtTargets() {
++        std::mutex recordLock;
++        std::vector<std::pair<uint32_t, Clock::time_point>> presented;
++        std::atomic<bool> lockHeld{true};
++        OutputWorker* self = nullptr;
++        OutputWorker worker([&](OutputWorker::Job& job) {
++            if (self && self->swapchainLock().try_lock()) {
++                self->swapchainLock().unlock();
++                lockHeld = false;
++            }
++            const std::lock_guard guard(recordLock);
++            presented.emplace_back(job.imageIndex, Clock::now());
++            return job.imageIndex == 7 ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
++        });
++        self = &worker;
++        const auto start = Clock::now() + 5ms;
++        std::vector<Clock::time_point> targets;
++        for (uint32_t batch = 0; batch < 20; ++batch) {
++            std::vector<OutputWorker::Job> jobs;
++            for (uint32_t output = 0; output < 2; ++output) {
++                OutputWorker::Job job;
++                job.target = start + std::chrono::microseconds(8333) * (batch * 2 + output);
++                job.imageIndex = batch * 2 + output;
++                targets.push_back(job.target);
++                jobs.push_back(std::move(job));
++            }
++            worker.submit(std::move(jobs));
++            std::this_thread::sleep_until(start + std::chrono::microseconds(8333) * (batch * 2));
++        }
++        worker.drain();
++        expect(presented.size() == 40, "every job presented");
++        double worstLate = 0, worstEarly = 0;
++        for (size_t i = 0; i < presented.size(); ++i) {
++            expect(presented[i].first == i, "jobs keep their order");
++            const double d = ms(presented[i].second - targets[i]);
++            worstLate = std::max(worstLate, d);
++            worstEarly = std::min(worstEarly, d);
++        }
++        std::cout << "worker: presented " << presented.size() << " jobs, earliest " << worstEarly
++                  << " ms, latest " << worstLate << " ms against target\n";
++        expect(worstEarly >= -0.05, "never noticeably before the target");
++        // Generous: test machines run other tests beside this one. The logs on the
++        // device (operation=lsdeck-output-worker) show the real lateness.
++        expect(worstLate < 15.0, "close to the target even on a busy machine");
++        expect(lockHeld, "the swapchain lock is held while presenting");
++        expect(worker.takeResult() == VK_SUBOPTIMAL_KHR, "suboptimal is reported");
++        expect(worker.takeResult() == VK_SUCCESS, "results are taken once");
++    }
++
++    void workerStopFlushesAndKeepsErrors() {
++        std::vector<Clock::time_point> presented;
++        OutputWorker worker([&](OutputWorker::Job& job) {
++            presented.push_back(Clock::now());
++            return job.imageIndex == 1 ? VK_ERROR_OUT_OF_DATE_KHR : VK_SUBOPTIMAL_KHR;
++        });
++        std::vector<OutputWorker::Job> jobs(3);
++        const auto far = Clock::now() + 10s;
++        for (uint32_t i = 0; i < 3; ++i) {
++            jobs[i].target = far;
++            jobs[i].imageIndex = i;
++        }
++        worker.submit(std::move(jobs));
++        std::this_thread::sleep_for(5ms);
++        const auto stopAt = Clock::now();
++        worker.stop();
++        expect(presented.size() == 3, "stop presents every queued job");
++        expect(!presented.empty() && presented.back() - stopAt < 200ms, "stop does not wait for the targets");
++        expect(worker.takeResult() == VK_ERROR_OUT_OF_DATE_KHR, "an error outranks suboptimal");
++        std::vector<OutputWorker::Job> late(1);
++        late[0].target = far;
++        worker.submit(std::move(late));
++        expect(presented.size() == 4, "a stopped worker presents new jobs at once");
++        worker.drain();
++    }
++
++    void acquirePollsOutsideTheLock() {
++        OutputWorker worker([](OutputWorker::Job&) { return VK_SUCCESS; });
++        int calls = 0;
++        bool alwaysLocked = true;
++        const auto result = acquireWithOutputWorker(&worker, 50'000'000, [&](const uint64_t timeout) {
++            if (worker.swapchainLock().try_lock()) {
++                worker.swapchainLock().unlock();
++                alwaysLocked = false;
++            }
++            expect(timeout == 0, "lower acquire is never asked to block");
++            return ++calls < 5 ? VK_NOT_READY : VK_SUCCESS;
++        });
++        expect(result == VK_SUCCESS && calls == 5, "acquire retries until an image is free");
++        expect(alwaysLocked, "each attempt holds the swapchain lock");
++        const auto started = Clock::now();
++        const auto timedOut = acquireWithOutputWorker(&worker, 3'000'000, [](uint64_t) { return VK_NOT_READY; });
++        expect(timedOut == VK_TIMEOUT && Clock::now() - started < 50ms, "the caller's timeout holds");
++        expect(acquireWithOutputWorker(&worker, 0, [](uint64_t) { return VK_NOT_READY; }) == VK_NOT_READY,
++            "a zero timeout returns the driver's answer");
++        uint64_t passed = 1;
++        expect(acquireWithOutputWorker(nullptr, 77, [&](const uint64_t timeout) { passed = timeout; return VK_SUCCESS; }) ==
++            VK_SUCCESS && passed == 77, "without a worker the acquire is unchanged");
++    }
++
++    // queue_sync with fake dispatchable handles.
++    struct FakeHandle { void* dispatch; };
++    FakeHandle deviceObject{reinterpret_cast<void*>(uintptr_t{0xD15}) };
++    FakeHandle queueObjects[2]{{reinterpret_cast<void*>(uintptr_t{0xD15})}, {reinterpret_cast<void*>(uintptr_t{0xD15})}};
++    std::atomic<int> inside[2]{};
++    std::atomic<bool> overlapped{false};
++    std::atomic<int> submits{0};
++    int queueIndex(VkQueue queue) { return reinterpret_cast<FakeHandle*>(queue) == &queueObjects[0] ? 0 : 1; }
++    void enter(VkQueue queue) {
++        if (inside[queueIndex(queue)].fetch_add(1) != 0)
++            overlapped = true;
++        std::this_thread::sleep_for(20us);
++        inside[queueIndex(queue)].fetch_sub(1);
++    }
++    VKAPI_ATTR VkResult VKAPI_CALL fakeSubmit(VkQueue queue, uint32_t, const VkSubmitInfo*, VkFence) {
++        enter(queue);
++        submits++;
++        return VK_SUCCESS;
++    }
++    VKAPI_ATTR VkResult VKAPI_CALL fakeSubmit2(VkQueue queue, uint32_t, const VkSubmitInfo2*, VkFence) {
++        enter(queue);
++        submits++;
++        return VK_SUCCESS;
++    }
++    VKAPI_ATTR VkResult VKAPI_CALL fakePresent(VkQueue queue, const VkPresentInfoKHR*) {
++        enter(queue);
++        return VK_SUCCESS;
++    }
++    VKAPI_ATTR VkResult VKAPI_CALL fakeWaitIdle(VkQueue queue) {
++        enter(queue);
++        return VK_SUCCESS;
++    }
++    VKAPI_ATTR VkResult VKAPI_CALL fakeDeviceWaitIdle(VkDevice) {
++        if (inside[0] != 0 || inside[1] != 0)
++            overlapped = true;
++        return VK_SUCCESS;
++    }
++    VKAPI_ATTR void VKAPI_CALL fakeGetQueue(VkDevice, uint32_t, uint32_t index, VkQueue* queue) {
++        *queue = reinterpret_cast<VkQueue>(&queueObjects[index]);
++    }
++    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fakeGetProcAddr(VkDevice, const char* name) {
++        if (std::strcmp(name, "vkQueueSubmit2") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(fakeSubmit2);
++        if (std::strcmp(name, "vkQueueWaitIdle") == 0)
++            return reinterpret_cast<PFN_vkVoidFunction>(fakeWaitIdle);
++        return nullptr;
++    }
++
++    void queueLocksSerializeEveryCaller() {
++        const auto device = reinterpret_cast<VkDevice>(&deviceObject);
++        const float priority = 1.0F;
++        const VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, 0, 2, &priority};
++        VkDeviceCreateInfo createInfo{};
++        createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
++        createInfo.queueCreateInfoCount = 1;
++        createInfo.pQueueCreateInfos = &queueInfo;
++        vk::VulkanDeviceFuncs funcs{};
++        funcs.QueueSubmit = fakeSubmit;
++        funcs.QueuePresentKHR = fakePresent;
++        funcs.DeviceWaitIdle = fakeDeviceWaitIdle;
++        funcs.GetDeviceQueue = fakeGetQueue;
++        queue_sync::install(device, createInfo, fakeGetProcAddr, funcs);
++        expect(funcs.QueueSubmit != fakeSubmit && funcs.QueuePresentKHR != fakePresent,
++            "MAKO's own queue calls are routed through the locks");
++        const auto submit2 = reinterpret_cast<PFN_vkQueueSubmit2>(queue_sync::procAddr(device, "vkQueueSubmit2"));
++        const auto waitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(queue_sync::procAddr(device, "vkQueueWaitIdle"));
++        const auto deviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(queue_sync::procAddr(device, "vkDeviceWaitIdle"));
++        expect(submit2 && waitIdle && deviceWaitIdle, "application lookups get the locked commands");
++        expect(!queue_sync::procAddr(device, "vkQueueSubmit2KHR"), "commands the driver lacks stay absent");
++        expect(!queue_sync::procAddr(device, "vkCmdDraw"), "other commands are not touched");
++        const auto queue = reinterpret_cast<VkQueue>(&queueObjects[0]);
++        std::vector<std::thread> threads;
++        for (int t = 0; t < 4; ++t) {
++            threads.emplace_back([&, t] {
++                for (int i = 0; i < 200; ++i) {
++                    if (t == 0) funcs.QueuePresentKHR(queue, nullptr);
++                    else if (t == 1) submit2(queue, 0, nullptr, VK_NULL_HANDLE);
++                    else if (t == 2) funcs.QueueSubmit(queue, 0, nullptr, VK_NULL_HANDLE);
++                    else if (i % 20 == 0) deviceWaitIdle(device);
++                    else waitIdle(queue);
++                }
++            });
++        }
++        for (auto& thread : threads)
++            thread.join();
++        expect(!overlapped, "no two calls on one queue overlap, and device idle excludes all queues");
++        expect(submits == 400, "every submit reached the driver");
++        // A queue the registration missed is found through its dispatch key.
++        static FakeHandle stray{reinterpret_cast<void*>(uintptr_t{0xD15})};
++        expect(funcs.QueueSubmit(reinterpret_cast<VkQueue>(&stray), 0, nullptr, VK_NULL_HANDLE) == VK_SUCCESS,
++            "an unregistered queue of the device is still forwarded");
++        queue_sync::uninstall(device);
++        expect(!queue_sync::procAddr(device, "vkQueueSubmit2"), "uninstall forgets the device");
++    }
++}
++
++int main() {
++    gridKeepsEvenSpacingUnderJitter();
++    gridRealFrameOneSourceIntervalLater();
++    gridNeverGoesBackwards();
++    gridLinesUpWithFixedRefresh();
++    chainCopiesAndRejects();
++    workerPresentsInOrderAtTargets();
++    workerStopFlushesAndKeepsErrors();
++    acquirePollsOutsideTheLock();
++    queueLocksSerializeEveryCaller();
++    if (failures) {
++        std::cerr << failures << " failure(s)\n";
++        return 1;
++    }
++    std::cout << "lsdeck output worker tests passed\n";
++    return 0;
++}
 diff --git a/engine/mako-render/tests/profile_update_tests.cpp b/engine/mako-render/tests/profile_update_tests.cpp
 index faadd1c..2200010 100644
 --- a/engine/mako-render/tests/profile_update_tests.cpp
