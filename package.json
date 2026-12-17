@@ -1,6 +1,6 @@
 {
   "name": "ls-deck",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "Lossless Scaling frame generation (LSFG 3.1) and scaling (LS1, FSR) on SteamOS devices: per-game toggle, live status and Lossless Scaling's frame generation and scaling settings. Needs your own copy of Lossless Scaling.",
   "type": "module",
   "scripts": {
@@ -19,7 +19,7 @@
   "license": "BSD-3-Clause",
   "devDependencies": {
     "@decky/rollup": "^1.0.2",
-    "@decky/ui": "^4.11.0",
+    "@decky/ui": "^5.0.4",
     "@types/react": "19.1.1",
     "@types/react-dom": "19.1.1",
     "@types/webpack": "^5.28.5",

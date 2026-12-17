@@ -5,9 +5,10 @@
 // Finding the games is adapted from Decky LSFG-VK by Kurt Himebauch (BSD-3-Clause,
 // https://github.com/xXJSONDeruloXx/decky-lsfg-vk): Steam games from the backend (the libraries'
 // appmanifest files), non-Steam games from Steam's shortcuts.
-import { ButtonItem, PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
+import { PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
+import { ButtonItem } from "./menufocus";
 import { toaster } from "@decky/api";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 export interface ListedGame {
   appid: string;
@@ -95,14 +96,15 @@ export async function listGames(installed: () => Promise<{ appid: string; name: 
 export function GamesPage(props: GamesPageProps) {
   const [games, setGames] = useState<ListedGame[] | null>(null);
   const [on, setOn] = useState<Set<string>>(new Set());
-  const [busy, setBusy] = useState<string | null>(null);
   const [problem, setProblem] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
   const [shown, setShown] = useState(PAGE);
   const [progress, setProgress] = useState("");
-  // Steam's toggle keeps its own on/off when a change is refused; a new key draws it anew (only then,
-  // so the focus stays on the toggle otherwise)
-  const [rev, setRev] = useState(0);
+  // Nothing here is disabled or drawn anew while it works: a control that is disabled or replaced
+  // loses the focus, and Steam then gives the press to another one. A press during the work does
+  // nothing instead. A toggle shows the new state at once; a refused change sets it back, and that
+  // change of its state is what Steam's toggle follows.
+  const working = useRef(false);
 
   useEffect(() => {
     listGames(props.installed).then(setGames);
@@ -118,7 +120,17 @@ export function GamesPage(props: GamesPageProps) {
   }, [games, search]);
 
   const toggle = async (g: ListedGame, value: boolean) => {
-    setBusy(g.appid);
+    if (working.current) {
+      setOn((cur) => new Set(cur)); // the press is not taken: the toggle shows the state again
+      return;
+    }
+    working.current = true;
+    setOn((cur) => {
+      const next = new Set(cur);
+      if (value) next.add(g.appid);
+      else next.delete(g.appid);
+      return next;
+    });
     try {
       const why = await props.setGame(g, value);
       setProblem((p) => {
@@ -128,20 +140,20 @@ export function GamesPage(props: GamesPageProps) {
         return next;
       });
       if (why) toaster.toast({ title: props.plugin, body: `${g.name}: ${why}` });
-      setOn(new Set(await props.enabledGames()));
-      if (why) setRev((n) => n + 1); // refused: the toggle goes back
+      setOn(new Set(await props.enabledGames())); // refused: the toggle goes back
     } catch (e) {
       toaster.toast({ title: props.plugin, body: String(e) });
-      setRev((n) => n + 1);
+      setOn(new Set(await props.enabledGames().catch(() => [] as string[])));
     } finally {
-      setBusy(null);
+      working.current = false;
     }
   };
 
   const setAll = async (value: boolean) => {
-    if (!games) return;
+    if (!games || working.current) return;
     const targets = games.filter((g) => (value ? !on.has(g.appid) : on.has(g.appid)));
-    setBusy("all");
+    if (!targets.length) return;
+    working.current = true;
     const probs = { ...problem };
     let skipped = 0;
     try {
@@ -160,7 +172,6 @@ export function GamesPage(props: GamesPageProps) {
       }
       setProblem(probs);
       setOn(new Set(await props.enabledGames()));
-      setRev((n) => n + 1);
       toaster.toast({
         title: props.plugin,
         body:
@@ -168,8 +179,8 @@ export function GamesPage(props: GamesPageProps) {
           (skipped ? `, ${skipped} skipped (the reason is shown under each game).` : "."),
       });
     } finally {
+      working.current = false;
       setProgress("");
-      setBusy(null);
     }
   };
 
@@ -189,12 +200,12 @@ export function GamesPage(props: GamesPageProps) {
         {props.allButtons && games !== null && games.length > 0 && (
           <>
             <PanelSectionRow>
-              <ButtonItem layout="below" disabled={busy !== null} onClick={() => setAll(true)}>
+              <ButtonItem layout="below" onClick={() => setAll(true)}>
                 Turn on all
               </ButtonItem>
             </PanelSectionRow>
             <PanelSectionRow>
-              <ButtonItem layout="below" disabled={busy !== null || on.size === 0} onClick={() => setAll(false)}>
+              <ButtonItem layout="below" onClick={() => setAll(false)}>
                 Turn off all
               </ButtonItem>
             </PanelSectionRow>
@@ -228,7 +239,6 @@ export function GamesPage(props: GamesPageProps) {
         {matching.slice(0, shown).map((g) => (
           <PanelSectionRow key={g.appid}>
             <ToggleField
-              key={`${g.appid}-${rev}`}
               label={g.name}
               description={
                 problem[g.appid] ? (
@@ -240,7 +250,6 @@ export function GamesPage(props: GamesPageProps) {
                 ) : undefined
               }
               checked={on.has(g.appid)}
-              disabled={busy !== null}
               onChange={(v: boolean) => toggle(g, v)}
             />
           </PanelSectionRow>

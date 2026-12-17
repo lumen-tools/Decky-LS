@@ -1020,11 +1020,20 @@ def write_in_place(path: str, text: str) -> bool:
     return True
 
 
-def mangohud_limit(game: dict) -> int:
-    """MangoHud's limit for this game: the Fixed-mode limit while frame generation is on."""
+def limit_applies(game: dict) -> bool:
+    """The plugin's limit holds the real frames: in Fixed mode while frame generation is on, and
+    while the game is only scaled (frame generation off, scaling on)."""
     p = sanitize_profile(game["profile"])
-    on = game["enabled"] and p["fg"] == "lsfg" and p["mode"] == "fixed"
-    return p["limit"] if on else 0
+    if not game["enabled"]:
+        return False
+    if p["fg"] == "lsfg":
+        return p["mode"] == "fixed"
+    return p["scaling"] != "off"
+
+
+def mangohud_limit(game: dict) -> int:
+    """MangoHud's limit for this game (see limit_applies)."""
+    return sanitize_profile(game["profile"])["limit"] if limit_applies(game) else 0
 
 
 def profile_to_toml(appid: str, game: dict, dll_found: bool = True, compare: bool = False,
@@ -1058,9 +1067,10 @@ def profile_to_toml(appid: str, game: dict, dll_found: bool = True, compare: boo
         # Fixed: the plugin's limit. Adaptive: the target. Below it the game runs free, as in Lossless
         # Scaling; above it, where Lossless Scaling's capture skips the extra frames on Windows, the
         # layer sits in the game's own presents, so the game is held at the target instead of queuing.
-        # The limit belongs to frame generation: with it off the game runs at its own frame rate.
-        # With MangoHud in front, it holds the real frames in Fixed mode and MAKO's own cap stays 0.
-        f"base_fps_cap = {(p['target'] if adaptive else (0 if mangohud else p['limit'])) if fg else 0}",
+        # With frame generation off the limit still holds the game while it is only scaled;
+        # otherwise the game runs at its own frame rate.
+        # With MangoHud in front, it holds the real frames (Fixed, scaling only) and MAKO's cap stays 0.
+        f"base_fps_cap = {p['target'] if fg and adaptive else (0 if mangohud or not limit_applies(game) else p['limit'])}",
         *([f"frame_generation_compare = true # ls-deck-compare {appid}"] if compare else []),
         f"scaling_enabled = {'false' if p['scaling'] == 'off' else 'true'}",
         f"scaling_method = {_toml_str(SCALING_METHOD.get(p['scaling'], 'ls1'))}",
@@ -1171,8 +1181,8 @@ class Store:
             fg = p["fg"] == "lsfg"
             compare = fg and self.compare_active(appid)
             adaptive = p["mode"] == "adaptive"
-            limit = (p["target"] if adaptive else p["limit"]) if fg else 0
-            output = limit if compare or adaptive else limit * p["multiplier"]
+            limit = p["target"] if fg and adaptive else (p["limit"] if limit_applies(g) else 0)
+            output = limit if compare or adaptive or not fg else limit * p["multiplier"]
             games[appid] = {"frame_generation": fg and not compare, "limit": limit, "output": output,
                             "scaling": p["scaling"] != "off"}
         try:
@@ -1716,7 +1726,7 @@ class Plugin:
         line in MAKO's log; None while there is none yet."""
         out = {}
         for appid, g in list(self.store.data["games"].items()):
-            if mangohud_limit(g) <= 0:
+            if mangohud_limit(g) <= 0 or g["profile"]["fg"] != "lsfg":
                 continue
             sess = _read_session(appid)
             if not sess or not sess.get("mangohud") or not _game_running(appid, sess):
@@ -2007,15 +2017,22 @@ class Plugin:
         return done
 
     def _screen_fps(self, appid: str) -> int:
-        """Frames per second on screen while Decky LS generates frames in the running game: the
-        limit x multiplier (Fixed), the target (Adaptive), the limit alone in Compare (as in the
-        shared status). 0 in Fixed without a limit."""
+        """Frames per second on screen while Decky LS limits the running game: the limit x
+        multiplier (Fixed), the target (Adaptive), the limit alone in Compare and with scaling only
+        (as in the shared status). 0 without a limit."""
         g = self.store.data["games"].get(appid)
         if not g or not g["enabled"]:
             return 0
         p = g["profile"]
         if p["fg"] != "lsfg":
-            return 0
+            # scaling only: the plugin's limit holds the game, so Steam's limit goes off as well
+            limit = mangohud_limit(g)
+            if limit <= 0:
+                return 0
+            sess = _read_session(appid)
+            if not sess or not sess["on"] or not _game_running(appid, sess):
+                return 0
+            return limit
         adaptive = p["mode"] == "adaptive"
         limit = p["target"] if adaptive else p["limit"]
         if limit <= 0:

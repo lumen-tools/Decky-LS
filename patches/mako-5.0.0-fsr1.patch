@@ -172,10 +172,10 @@ index 38f09d6..9553ca0 100644
                  });
              });
 diff --git a/engine/mako-render/src/gamescope_scaling_surface.cpp b/engine/mako-render/src/gamescope_scaling_surface.cpp
-index 39c5faf..ba9e888 100644
+index 39c5faf..3ef19ed 100644
 --- a/engine/mako-render/src/gamescope_scaling_surface.cpp
 +++ b/engine/mako-render/src/gamescope_scaling_surface.cpp
-@@ -214,6 +214,11 @@ struct GamescopeScalingSurface::Impl {
+@@ -214,6 +214,25 @@ struct GamescopeScalingSurface::Impl {
          uint64_t diagnosticId{};
          uint64_t refreshCycleNs{};
          uint64_t refreshIntervalNs{};
@@ -184,10 +184,39 @@ index 39c5faf..ba9e888 100644
 +        std::chrono::steady_clock::time_point frameLimitNext{};
 +        // the highest display refresh seen: Steam's frame limit can lower the refresh itself
 +        uint32_t peakRefreshHz{};
++        // Modified by lumen-tools (2026) for LS Deck: how late gamescope showed the
++        // output worker's outputs against their deadlines (last eight), to see a
++        // FIFO queue that formed while the rate changed; and the worker's
++        // timing-v2 serials with their deadlines (v2 feedback has no deadline).
++        std::array<int64_t, 8> lsdeckLateness{};
++        size_t lsdeckLatenessCount{0};
++        size_t lsdeckLatenessNext{0};
++        std::array<std::pair<uint64_t, uint64_t>, 16> lsdeckDeadlines{};
++        size_t lsdeckDeadlineNext{0};
++        void recordLateness(const int64_t ns) {
++            this->lsdeckLateness[this->lsdeckLatenessNext] = ns;
++            this->lsdeckLatenessNext = (this->lsdeckLatenessNext + 1) % this->lsdeckLateness.size();
++            this->lsdeckLatenessCount = std::min(this->lsdeckLatenessCount + 1, this->lsdeckLateness.size());
++        }
          ~Content() {
              if (owner)
                  owner->release(proxy);
-@@ -658,8 +663,22 @@ struct GamescopeScalingSurface::Impl {
+@@ -636,6 +655,14 @@ struct GamescopeScalingSurface::Impl {
+         // The reported present time lets the owner detect outputs that queued a
+         // whole refresh behind its deadlines.
+         const auto displayed = time(actualHi, actualLo);
++        {
++            // lumen-tools: LS Deck output worker queue detection
++            const uint64_t desiredNs = (uint64_t{desiredHi} << 32) | desiredLo;
++            const uint64_t actualNs = (uint64_t{actualHi} << 32) | actualLo;
++            if (desiredNs && actualNs && desiredNs <= static_cast<uint64_t>(INT64_MAX) &&
++                    actualNs <= static_cast<uint64_t>(INT64_MAX))
++                content.recordLateness(static_cast<int64_t>(actualNs) - static_cast<int64_t>(desiredNs));
++        }
+         if (validReadiness) {
+             // Preserve only positive latch-to-refresh room. Stale predictions
+             // have no allowance and must not move the recovered latch earlier.
+@@ -658,8 +685,22 @@ struct GamescopeScalingSurface::Impl {
      }
      static void refreshCycle(void* data, wl_proxy*, uint32_t hi, uint32_t lo) {
          auto& content = *static_cast<Content*>(data);
@@ -212,7 +241,159 @@ index 39c5faf..ba9e888 100644
      }
      static void presentTiming(void* data, wl_proxy*, uint32_t serialHi, uint32_t serialLo,
              uint32_t queueHi, uint32_t queueLo, uint32_t latchHi, uint32_t latchLo,
-@@ -1408,6 +1427,13 @@ VkResult GamescopeScalingSurface::preparePresent(
+@@ -684,6 +725,15 @@ struct GamescopeScalingSurface::Impl {
+                 ? OrderedPresentTimeline::TimePoint{std::chrono::duration_cast<
+                     OrderedPresentTimeline::Clock::duration>(std::chrono::nanoseconds(pixel))}
+                 : OrderedPresentTimeline::TimePoint{});
++        // lumen-tools: LS Deck output worker queue detection (its own serials only)
++        if (pixel && pixel <= static_cast<uint64_t>(INT64_MAX)) {
++            for (const auto& [owned, deadline] : content.lsdeckDeadlines) {
++                if (owned != serial || !deadline)
++                    continue;
++                content.recordLateness(static_cast<int64_t>(pixel) - static_cast<int64_t>(deadline));
++                break;
++            }
++        }
+         if (content.timing) {
+             const auto frame = content.timing->feedbackTiming(
+                 serial, queueEnd, latch, pixel, nowNs);
+@@ -1363,6 +1413,135 @@ bool GamescopeScalingSurface::setHdrMetadata(const VkSurfaceKHR surface,
+     return true;
+ }
+ 
++// Modified by lumen-tools (2026) for LS Deck: output worker support (see the header).
++std::optional<GamescopeScalingSurface::TimedPresentLimits>
++GamescopeScalingSurface::timedPresentLimits(const VkSurfaceKHR surface,
++        const VkSwapchainKHR swapchain) {
++    const std::unique_lock lock(impl->mutex);
++    const auto found = impl->surfaces.find(surface);
++    if (found == impl->surfaces.end())
++        return std::nullopt;
++    const auto content = found->second->contents.find(swapchain);
++    if (content == found->second->contents.end())
++        return std::nullopt;
++    const auto& state = *content->second;
++    if (state.compositorPresentMode != VK_PRESENT_MODE_FIFO_KHR ||
++            !OrderedPresentTimeline::validRate(state.refreshHz))
++        return std::nullopt;
++    const auto validCycle = [](const uint64_t ns) {
++        return ns >= 1000000 && ns <= 1000000000;
++    };
++    std::chrono::steady_clock::duration refresh = std::chrono::duration_cast<
++        std::chrono::steady_clock::duration>(std::chrono::duration<double>(1.0 / state.refreshHz));
++    if (state.timingVersion >= 2 && validCycle(state.refreshIntervalNs))
++        refresh = std::chrono::nanoseconds(state.refreshIntervalNs);
++    auto minimum = refresh;
++    if (validCycle(state.refreshCycleNs) &&
++            std::chrono::nanoseconds(state.refreshCycleNs) > minimum)
++        minimum = std::chrono::nanoseconds(state.refreshCycleNs);
++    return TimedPresentLimits{refresh, minimum};
++}
++
++std::optional<std::chrono::nanoseconds> GamescopeScalingSurface::takeQueuedLateness(
++        const VkSurfaceKHR surface, const VkSwapchainKHR swapchain) {
++    std::unique_lock lock(impl->mutex);
++    const auto found = impl->surfaces.find(surface);
++    if (found == impl->surfaces.end())
++        return std::nullopt;
++    const auto content = found->second->contents.find(swapchain);
++    if (content == found->second->contents.end())
++        return std::nullopt;
++    // Feedback read by the connection thread is handled here, as in preparePresent.
++    if (impl->dispatch(*found->second, content->second.get(), surface, swapchain,
++            "lateness") != VK_SUCCESS)
++        return std::nullopt;
++    auto& state = *content->second;
++    if (state.lsdeckLatenessCount < state.lsdeckLateness.size())
++        return std::nullopt;
++    const auto minimum = *std::min_element(state.lsdeckLateness.begin(), state.lsdeckLateness.end());
++    return std::chrono::nanoseconds(minimum);
++}
++
++void GamescopeScalingSurface::resetQueuedLateness(const VkSurfaceKHR surface,
++        const VkSwapchainKHR swapchain) {
++    std::unique_lock lock(impl->mutex);
++    const auto found = impl->surfaces.find(surface);
++    if (found == impl->surfaces.end())
++        return;
++    const auto content = found->second->contents.find(swapchain);
++    if (content == found->second->contents.end())
++        return;
++    content->second->lsdeckLatenessCount = 0;
++    content->second->lsdeckLatenessNext = 0;
++}
++
++VkResult GamescopeScalingSurface::preparePresentAt(const VkSurfaceKHR surface,
++        const VkSwapchainKHR swapchain, const std::chrono::steady_clock::time_point presentAt,
++        const bool mailbox) {
++    const std::unique_lock lock(impl->mutex);
++    auto found = impl->surfaces.find(surface);
++    if (found == impl->surfaces.end())
++        return VK_SUCCESS;
++    auto content = found->second->contents.find(swapchain);
++    if (content == found->second->contents.end())
++        return impl->failure(*found->second, nullptr, surface, swapchain,
++            VK_ERROR_SURFACE_LOST_KHR, "missing-swapchain", "present");
++    const auto dispatched = impl->dispatch(*found->second, content->second.get(),
++        surface, swapchain, "present");
++    if (dispatched != VK_SUCCESS)
++        return dispatched;
++    auto& state = *content->second;
++    wl_argument args[2]{{.u = found->second->server}, {.u = found->second->window}};
++    impl->marshal(state.proxy, 1, nullptr, 1, 0, args);
++    if (state.compositorPresentMode) {
++        wl_argument mode{.u = static_cast<uint32_t>(mailbox
++            ? VK_PRESENT_MODE_MAILBOX_KHR : *state.compositorPresentMode)};
++        impl->marshal(state.proxy, 3, nullptr, 1, 0, &mode);
++    }
++    // A deadline only where the ordered FIFO timeline would set one.
++    if (state.compositorPresentMode == VK_PRESENT_MODE_FIFO_KHR &&
++            OrderedPresentTimeline::validRate(state.refreshHz)) {
++        const auto ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++            presentAt.time_since_epoch()).count());
++        if (state.timingVersion >= 2) {
++            if (++state.presentId == 0)
++                ++state.presentId;
++            wl_argument timing[5]{
++                {.u = static_cast<uint32_t>(state.presentId >> 32)},
++                {.u = static_cast<uint32_t>(state.presentId)},
++                {.u = static_cast<uint32_t>(ns >> 32)},
++                {.u = static_cast<uint32_t>(ns)},
++                {.u = 0}, // Absolute CLOCK_MONOTONIC deadline, including under VRR.
++            };
++            impl->marshal(state.proxy, 6, nullptr, 2, 0, timing);
++            state.lsdeckDeadlines[state.lsdeckDeadlineNext] = {state.presentId, ns};
++            state.lsdeckDeadlineNext = (state.lsdeckDeadlineNext + 1) % state.lsdeckDeadlines.size();
++        } else {
++            state.presentId = static_cast<uint32_t>(state.presentId + 1);
++            wl_argument timing[3]{
++                {.u = static_cast<uint32_t>(state.presentId)},
++                {.u = static_cast<uint32_t>(ns >> 32)},
++                {.u = static_cast<uint32_t>(ns)},
++            };
++            impl->marshal(state.proxy, 5, nullptr, 1, 0, timing);
++        }
++        if (state.timing) {
++            const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now().time_since_epoch()).count());
++            auto& diagnostics = *state.timing;
++            diagnostics.request(state.presentId, ns, now, now);
++            if (const auto window = diagnostics.take(now))
++                present_diagnostics::logBridgeTiming(state.diagnosticId,
++                    swapchain, *window, diagnostics.outstanding(), state.refreshCycleNs,
++                    state.timingVersion, state.refreshIntervalNs);
++        }
++    }
++    if (impl->flush() < 0 && errno != EAGAIN)
++        return impl->failure(*found->second, content->second.get(), surface, swapchain,
++            VK_ERROR_SURFACE_LOST_KHR, "flush-failed", "present", errno);
++    return VK_SUCCESS;
++}
++
+ VkResult GamescopeScalingSurface::preparePresent(
+         const VkSurfaceKHR surface, const VkSwapchainKHR swapchain,
+         const double outputFps, const uint32_t refreshHz,
+@@ -1408,6 +1587,13 @@ VkResult GamescopeScalingSurface::preparePresent(
                  refreshRate = 1e9 / static_cast<double>(interval);
              if (validCycle(cycle) && (!validCycle(interval) || cycle >= interval))
                  outputRate = std::min(outputRate, 1e9 / static_cast<double>(cycle));
@@ -226,7 +407,7 @@ index 39c5faf..ba9e888 100644
          }
          slot = content->second->presentTimeline.schedule(
              now, outputRate, refreshRate, outputBatchSize, generationEnabled, sourceDeadline);
-@@ -1438,6 +1464,48 @@ VkResult GamescopeScalingSurface::preparePresent(
+@@ -1438,6 +1624,48 @@ VkResult GamescopeScalingSurface::preparePresent(
              surface, swapchain, "present-after-wait");
          if (afterWait != VK_SUCCESS)
              return afterWait;
@@ -275,6 +456,45 @@ index 39c5faf..ba9e888 100644
      }
      wl_argument args[2]{{.u = found->second->server}, {.u = found->second->window}};
      impl->marshal(content->second->proxy, 1, nullptr, 1, 0, args);
+diff --git a/engine/mako-render/src/gamescope_scaling_surface.hpp b/engine/mako-render/src/gamescope_scaling_surface.hpp
+index d8f604a..9ce5801 100644
+--- a/engine/mako-render/src/gamescope_scaling_surface.hpp
++++ b/engine/mako-render/src/gamescope_scaling_surface.hpp
+@@ -116,6 +116,34 @@ namespace mako::layer {
+             std::optional<uint64_t> sourceFrameSerial = std::nullopt,
+             std::optional<std::chrono::steady_clock::time_point>* scheduledDeadline = nullptr,
+             std::optional<std::chrono::steady_clock::time_point> sourceDeadline = std::nullopt);
++        // Modified by lumen-tools (2026) for LS Deck: the output worker's bridge outputs.
++        struct TimedPresentLimits {
++            /// One refresh of the bridge's ordered FIFO timeline.
++            std::chrono::steady_clock::duration refreshPeriod;
++            /// Shortest output spacing the compositor accepts (Steam's
++            /// frame limit arrives as a longer refresh cycle).
++            std::chrono::steady_clock::duration minimumOutputInterval;
++        };
++        /// Limits when this swapchain's outputs can carry absolute display
++        /// deadlines (ordered FIFO timeline with a known refresh), else nothing.
++        [[nodiscard]] std::optional<TimedPresentLimits> timedPresentLimits(
++            VkSurfaceKHR surface, VkSwapchainKHR swapchain);
++        /// Annotate the next commit of this swapchain like preparePresent, but
++        /// with the caller's absolute display deadline and without waiting:
++        /// the caller already chose the time and submits ahead of it.
++        /// mailbox: commit as MAILBOX instead of the swapchain's compositor
++        /// mode. Gamescope latches FIFO commits only on its refresh ticks,
++        /// which under VRR quantizes the outputs to the maximum refresh; a
++        /// MAILBOX commit with a deadline is held to that deadline and then
++        /// flipped (VRR) at once.
++        [[nodiscard]] VkResult preparePresentAt(VkSurfaceKHR surface, VkSwapchainKHR swapchain,
++            std::chrono::steady_clock::time_point presentAt, bool mailbox = false);
++        /// The smallest lateness (display minus deadline) of the last eight
++        /// worker outputs gamescope reported, once eight arrived. A whole
++        /// refresh or more means a FIFO queue formed in gamescope.
++        [[nodiscard]] std::optional<std::chrono::nanoseconds> takeQueuedLateness(
++            VkSurfaceKHR surface, VkSwapchainKHR swapchain);
++        void resetQueuedLateness(VkSurfaceKHR surface, VkSwapchainKHR swapchain);
+         [[nodiscard]] bool owns(VkSurfaceKHR surface) const;
+         [[nodiscard]] bool hdrEnabled() const;
+ 
 diff --git a/engine/mako-render/src/instance.cpp b/engine/mako-render/src/instance.cpp
 index 4c677ec..80424b3 100644
 --- a/engine/mako-render/src/instance.cpp
@@ -379,25 +599,24 @@ index 8e2c0e7..e6d6efa 100644
  
      private:
 diff --git a/engine/mako-render/src/profile_update.hpp b/engine/mako-render/src/profile_update.hpp
-index d0bbfd8..48031a1 100644
+index d0bbfd8..5c28055 100644
 --- a/engine/mako-render/src/profile_update.hpp
 +++ b/engine/mako-render/src/profile_update.hpp
-@@ -515,9 +515,12 @@ namespace mako::layer {
+@@ -515,9 +515,10 @@ namespace mako::layer {
      [[nodiscard]] inline double effectiveBaseFpsCap(
              const ls::GameConf& profile,
              const std::optional<uint32_t> gamescopeRefreshHz = std::nullopt) {
 -        if (!profile.frame_generation_provisioned ||
 -                !profile.frame_generation_enabled)
-+        if (!profile.frame_generation_provisioned)
-             return 0.0;
-+        // Modified by lumen-tools (2026): Compare keeps the cap for real frames.
-+        if (!profile.frame_generation_enabled)
-+            return profile.frame_generation_compare
-+                ? static_cast<double>(profile.base_fps_cap) : 0.0;
+-            return 0.0;
++        // Modified by lumen-tools (2026): with frame generation off (Compare, or scaling only)
++        // the configured cap still holds the real frames; the plugin writes 0 where none applies.
++        if (!profile.frame_generation_provisioned || !profile.frame_generation_enabled)
++            return static_cast<double>(profile.base_fps_cap);
          if (!effectiveFrameGenerationEnabled(profile, gamescopeRefreshHz))
              return static_cast<double>(profile.base_fps_cap);
          if (profile.adaptive && profile.adaptive_auto_base_fps_cap) {
-@@ -639,6 +642,41 @@ namespace mako::layer {
+@@ -639,6 +640,41 @@ namespace mako::layer {
              effectiveFrameGenerationEnabled(profile, gamescopeRefreshHz);
      }
  
@@ -5760,10 +5979,10 @@ index 0000000..145a420
 +}
 diff --git a/engine/mako-render/src/swapchain/output_worker.hpp b/engine/mako-render/src/swapchain/output_worker.hpp
 new file mode 100644
-index 0000000..8bd33ac
+index 0000000..66a799f
 --- /dev/null
 +++ b/engine/mako-render/src/swapchain/output_worker.hpp
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,403 @@
 +/* SPDX-License-Identifier: GPL-3.0-or-later */
 +// Modified by lumen-tools (2026) for LS Deck: added file.
 +//
@@ -5802,6 +6021,8 @@ index 0000000..8bd33ac
 +#include <vulkan/vulkan_core.h>
 +
 +namespace mako::layer {
++
++    class GamescopeScalingSurface;
 +
 +    /// An owned copy of the present pNext structures an output may carry
 +    /// after the application's present call returned. Single-swapchain
@@ -5987,7 +6208,8 @@ index 0000000..8bd33ac
 +        /// `refresh` lines the grid up with the display (fixed refresh only).
 +        [[nodiscard]] std::optional<Batch> schedule(const TimePoint cadence, const TimePoint now,
 +                const Clock::duration sourceInterval, const size_t count,
-+                const std::optional<steadyframe::Refresh>& refresh, Event* event = nullptr) {
++                const std::optional<steadyframe::Refresh>& refresh, Event* event = nullptr,
++                const double refreshPhase = 0.25) {
 +            if (event)
 +                *event = Event::None;
 +            if (count < 2 || sourceInterval <= Clock::duration::zero())
@@ -5997,8 +6219,10 @@ index 0000000..8bd33ac
 +                return std::nullopt;
 +            const auto ideal = cadence + sourceInterval;
 +            auto real = ideal;
++            // A few percent of change is measurement noise of the median, not a new
++            // rate: the grid keeps going at the new interval instead of restarting.
 +            const bool continuing = this->lastReal && this->lastCount == count &&
-+                std::chrono::abs(sourceInterval - this->lastInterval) * 100 <= this->lastInterval;
++                std::chrono::abs(sourceInterval - this->lastInterval) * 100 <= this->lastInterval * 3;
 +            if (continuing) {
 +                const auto predicted = *this->lastReal + sourceInterval;
 +                const auto error = ideal - predicted;
@@ -6020,7 +6244,7 @@ index 0000000..8bd33ac
 +                *event = Event::Start;
 +            }
 +            if (refresh)
-+                real += steadyframe::phase_correction(real, interval, *refresh);
++                real += steadyframe::phase_correction(real, interval, *refresh, refreshPhase);
 +            auto first = real - interval * static_cast<int64_t>(count - 1);
 +            // Never before the previous output plus half an interval, never in the past.
 +            auto earliest = now;
@@ -6054,7 +6278,13 @@ index 0000000..8bd33ac
 +        using Clock = std::chrono::steady_clock;
 +
 +        struct Job {
++            /// When the worker presents. For a scaling-bridge output this is
++            /// ahead of the display deadline (presentAt), which gamescope holds.
 +            Clock::time_point target;
++            std::optional<Clock::time_point> presentAt;
++            GamescopeScalingSurface* bridge{nullptr};
++            bool bridgeMailbox{false};
++            VkSurfaceKHR surface{VK_NULL_HANDLE};
 +            const vk::Vulkan* vk{nullptr};
 +            VkQueue queue{VK_NULL_HANDLE};
 +            VkSwapchainKHR swapchain{VK_NULL_HANDLE};
@@ -6157,10 +6387,18 @@ index 0000000..8bd33ac
 +
 +}
 diff --git a/engine/mako-render/src/swapchain/present.cpp b/engine/mako-render/src/swapchain/present.cpp
-index 0bc933a..5de5b25 100644
+index 0bc933a..9ab142b 100644
 --- a/engine/mako-render/src/swapchain/present.cpp
 +++ b/engine/mako-render/src/swapchain/present.cpp
-@@ -21,6 +21,7 @@
+@@ -4,6 +4,7 @@
+ #include "layer_role.hpp"
+ #include "swapchain/present/internal.hpp"
+ #include "swapchain/retirement.hpp"
++#include "gamescope_scaling_surface.hpp"
+ #include "adaptive_scheduler.hpp"
+ #include "mako-common/helpers/errors.hpp"
+ #include "mako-common/vulkan/command_buffer.hpp"
+@@ -21,6 +22,7 @@
  #include <exception>
  #include <iostream>
  #include <locale>
@@ -6168,7 +6406,7 @@ index 0bc933a..5de5b25 100644
  #include <optional>
  #include <sstream>
  #include <span>
-@@ -72,7 +73,9 @@ namespace {
+@@ -72,7 +74,9 @@ namespace {
  void Swapchain::PresentInvocation::waitForOutput(
          const DiagnosticsClock::time_point deadline) const {
      const auto waitStarted = startPresentDiagnostic();
@@ -6179,7 +6417,7 @@ index 0bc933a..5de5b25 100644
      // The old source-cap sleep preceded present diagnostics. Moving that
      // wait between outputs must not report intentional limiting as slow GPU
      // work or emit a slow-present record on every capped frame.
-@@ -83,9 +86,31 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+@@ -83,9 +87,31 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
          const VkQueue queue, const VkSwapchainKHR swapchain,
          void* nextChain, const uint32_t imageIndex,
          const std::span<const VkSemaphore> waitSemaphores) {
@@ -6212,7 +6450,7 @@ index 0bc933a..5de5b25 100644
      if (!this->frameRecorder)
          this->frameRecorder = std::make_unique<FrameRecorder>(FrameRecorder::launchSettings());
      // The application renders the top-left application extent of the image.
-@@ -96,7 +121,163 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
+@@ -96,7 +122,247 @@ VkResult Swapchain::present(const vk::Vulkan& vk,
      const auto waits = this->frameRecorder->observe(vk, queue, this->info.images.at(imageIndex),
          this->info.format, this->info.colorSpace, recorded,
          (this->info.imageUsage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0, waitSemaphores);
@@ -6260,6 +6498,14 @@ index 0bc933a..5de5b25 100644
 +        .pSwapchains = &job.swapchain,
 +        .pImageIndices = &job.imageIndex,
 +    };
++    if (job.bridge) {
++        // Modified by lumen-tools (2026) for LS Deck: gamescope holds this commit until
++        // its deadline on the output grid.
++        const auto prepared = job.bridge->preparePresentAt(job.surface, job.swapchain,
++            job.presentAt.value_or(job.target), job.bridgeMailbox);
++        if (prepared != VK_SUCCESS)
++            return completeRejectedPresent(job.vk->df().QueueSubmit, job.queue, presentInfo, prepared);
++    }
 +    return this->lowerPresentWithRetirementFence(*job.vk, job.queue, presentInfo).result;
 +}
 +
@@ -6268,8 +6514,17 @@ index 0bc933a..5de5b25 100644
 +    auto chain = nextChain ? DeferredPresentChain::copy(nextChain) : std::nullopt;
 +    if (nextChain && !chain)  // planDeferredOutputs proved the chain copyable
 +        throw ls::vulkan_error(VK_ERROR_UNKNOWN, "LS Deck output worker: present chain changed");
++    const auto at = invocation.deferredOutputs->at(std::min(output, invocation.deferredOutputs->count - 1));
++    // Scaling bridge: submit ahead with the grid time as gamescope's display
++    // deadline (planDeferredOutputs chose how far ahead and the commit mode).
++    const auto ahead = this->info.gamescopeScalingSurface ? this->outputBridgeLead : DiagnosticsClock::duration{};
 +    invocation.deferredJobs->push_back(OutputWorker::Job{
-+        .target = invocation.deferredOutputs->at(std::min(output, invocation.deferredOutputs->count - 1)),
++        .target = at - ahead,
++        .presentAt = this->info.gamescopeScalingSurface ? std::optional{at} : std::nullopt,
++        .bridge = this->info.gamescopeScalingSurface,
++        .bridgeMailbox = this->info.gamescopeScalingSurface &&
++            (this->outputBridgeMailbox || std::exchange(this->outputBridgeDrain, false)),
++        .surface = this->info.surface,
 +        .vk = &invocation.vk,
 +        .queue = invocation.queue,
 +        .swapchain = invocation.swapchain,
@@ -6293,8 +6548,7 @@ index 0bc933a..5de5b25 100644
 +}
 +
 +void Swapchain::noteOutputWorkerState(const bool engaged, const char* reason) {
-+    if (engaged == this->outputWorkerEngaged &&
-+            (engaged || std::string_view(reason) == this->outputWorkerReason))
++    if (engaged == this->outputWorkerEngaged && std::string_view(reason) == this->outputWorkerReason)
 +        return;
 +    this->outputWorkerEngaged = engaged;
 +    this->outputWorkerReason = reason;
@@ -6311,7 +6565,7 @@ index 0bc933a..5de5b25 100644
 +        const PresentationFramePlan& plan, const void* lowerNextChain,
 +        const bool compositorOutputTiming, const bool orderedAcquireRecoveryProbe,
 +        const double baseFpsCap, const bool sourceDeadlinePreparation,
-+        const DiagnosticsClock::time_point cadence) {
++        const DiagnosticsClock::time_point cadence, const VkSwapchainKHR swapchain) {
 +    const auto release = [this](const char* reason) -> std::optional<OutputClock::Batch> {
 +        this->outputClock.reset();
 +        this->noteOutputWorkerState(false, reason);
@@ -6325,11 +6579,18 @@ index 0bc933a..5de5b25 100644
 +        return release("present-result");
 +    if (this->profile.adaptive)
 +        return release("adaptive");
-+    if (!this->privateOrderedTransport || this->info.presentMode != VK_PRESENT_MODE_FIFO_KHR ||
-+            this->info.gamescopeScalingSurface)
++    if (!this->privateOrderedTransport || this->info.presentMode != VK_PRESENT_MODE_FIFO_KHR)
 +        return release("transport");
 +    if (compositorOutputTiming || hasPresentTiming(lowerNextChain))
 +        return release("present-timing");
++    // The scaling bridge carries each output's display deadline to gamescope.
++    std::optional<GamescopeScalingSurface::TimedPresentLimits> bridgeLimits;
++    if (this->info.gamescopeScalingSurface) {
++        bridgeLimits = this->info.gamescopeScalingSurface->timedPresentLimits(
++            this->info.surface, swapchain);
++        if (!bridgeLimits)
++            return release("bridge-untimed");
++    }
 +    if (this->info.applicationAcquireWindow || this->frameRecorder)
 +        return release("acquire-window");
 +    if (orderedAcquireRecoveryProbe || this->recoveryState.orderedAcquireRecovery.active() ||
@@ -6352,12 +6613,73 @@ index 0bc933a..5de5b25 100644
 +        return release("measuring");
 +    const auto refresh = this->gamescopePresentationFeedback.variableRefreshRequested()
 +        ? std::nullopt : displayRefresh();
++    // Fixed refresh: an output interval within 3 % of a whole number of refreshes
++    // is that number exactly. The measured median wanders by a few percent after
++    // a frame limit change (game and limiter settle), and an interval that is not
++    // the display's own keeps sliding against the refreshes until it settles.
++    if (refresh && refresh->period > DiagnosticsClock::duration::zero()) {
++        const auto count = static_cast<int64_t>(plan.scheduledGeneratedFrames.size() + 1);
++        const double output = std::chrono::duration<double>(*sourceInterval).count() /
++            static_cast<double>(count);
++        const double period = std::chrono::duration<double>(refresh->period).count();
++        const double refreshes = std::round(output / period);
++        if (refreshes >= 1.0 && std::abs(output - refreshes * period) <= output * 0.03)
++            sourceInterval = refresh->period * static_cast<int64_t>(refreshes) * count;
++    }
 +    OutputClock::Event event{};
++    // Scaling bridge: deadlines half a refresh after a refresh begins, so each
++    // commit (shortly before its deadline) reaches gamescope after the previous
++    // output was latched for the refresh in between.
 +    const auto batch = this->outputClock.schedule(cadence, DiagnosticsClock::now(), *sourceInterval,
-+        plan.scheduledGeneratedFrames.size() + 1, refresh, &event);
++        plan.scheduledGeneratedFrames.size() + 1, refresh, &event, bridgeLimits ? 0.5 : 0.25);
 +    if (!batch)
 +        return release("output-rate");
-+    this->noteOutputWorkerState(true, "fixed");
++    if (bridgeLimits) {
++        // Steam's frame limit (a longer compositor cycle) below the output rate:
++        // gamescope would drop outputs, so stay with the bridge's own timeline.
++        if (batch->interval * 100 < bridgeLimits->minimumOutputInterval * 98)
++            return release("bridge-frame-limit");
++        // Every output is committed shortly before its deadline, so the commits
++        // themselves keep the grid's spacing (frame time graphs measure them)
++        // and only one waits in gamescope at a time. Committing two refreshes
++        // ahead, as the bridge's own timeline does, displayed evenly but
++        // handed the generated and real image over in pairs.
++        // VRR: gamescope latches FIFO commits only on refresh ticks (outputs
++        // land on 8.3 ms steps at 120 Hz), so commit MAILBOX: held to the
++        // deadline, then flipped. With one commit waiting, MAILBOX never
++        // replaces an output. Fixed refresh keeps FIFO.
++        // Fixed refresh too: as FIFO, one output that misses its refresh (GPU a
++        // little late) queues behind the next and, at equal rates, every later
++        // output stays a refresh late until something drains the queue. As
++        // MAILBOX the late output and the next simply meet at one refresh and the
++        // newer is shown: one dropped output, nothing queued.
++        static_cast<void>(bridgeLimits->refreshPeriod);
++        this->outputBridgeMailbox = true;
++        this->outputBridgeLead = std::min<DiagnosticsClock::duration>(
++            std::chrono::milliseconds(3), batch->interval / 3);
++        // Fixed refresh: while the rate changes (a new frame limit, a new refresh
++        // rate) more outputs can arrive than refreshes pass, and gamescope's FIFO
++        // queue keeps them: every later output is then shown whole refreshes after
++        // its deadline, for good, because outputs and refreshes run at the same
++        // rate again. When the last eight outputs were all shown a refresh or
++        // more late, the next one goes as MAILBOX, which replaces the queued ones.
++        if (!this->outputBridgeMailbox) {
++            const auto lateness = this->info.gamescopeScalingSurface->takeQueuedLateness(
++                this->info.surface, swapchain);
++            if (lateness && *lateness >= bridgeLimits->refreshPeriod + std::chrono::milliseconds(2)) {
++                this->outputBridgeDrain = true;
++                this->info.gamescopeScalingSurface->resetQueuedLateness(this->info.surface, swapchain);
++                if (presentDiagnosticsEnabled())
++                    std::cerr << "MAKO Renderer: present diagnostics: operation=lsdeck-output-drain"
++                              << " context=" << this->diagnosticsState.contextId
++                              << " late_ms=" << std::chrono::duration<double, std::milli>(*lateness).count()
++                              << " refresh_ms=" << std::chrono::duration<double, std::milli>(
++                                    bridgeLimits->refreshPeriod).count() << '\n';
++            }
++        }
++    }
++    this->noteOutputWorkerState(true, !bridgeLimits ? "fixed"
++        : this->gamescopePresentationFeedback.variableRefreshRequested() ? "bridge-vrr" : "bridge");
 +    if (event != OutputClock::Event::None && presentDiagnosticsEnabled()) {
 +        std::ostringstream line;
 +        line.imbue(std::locale::classic());
@@ -6377,7 +6699,19 @@ index 0bc933a..5de5b25 100644
  }
  
  VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
-@@ -466,7 +647,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -204,6 +470,11 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+         displayTimingControlsOutput(this->wsiPresentTimingQuery != nullptr,
+             this->privateOrderedTransport, this->gamescopeRefreshHz.value_or(0)) ||
+         ownedTimingControlsOutput;
++    // lumen-tools: the output worker times the scaling bridge itself.
++    const bool compositorOutputTimingOutsideBridge =
++        displayTimingControlsOutput(this->wsiPresentTimingQuery != nullptr,
++            this->privateOrderedTransport, this->gamescopeRefreshHz.value_or(0)) ||
++        ownedTimingControlsOutput;
+     if (this->profile.gpu_headroom_percent > 0 || this->gpuHeadroomResult.state != "off") {
+         const bool headroomEnabled = this->profile.gpu_headroom_percent > 0 &&
+             !this->steamMenuSuspended && !this->destinationImages.empty() &&
+@@ -466,7 +737,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
      if (!sourceDeadlinePacing)
          this->realFramePacer.resetOutputs();
      if (!sourceDeadlinePreparation && limiterDeadline > limiterArrival)
@@ -6386,7 +6720,7 @@ index 0bc933a..5de5b25 100644
      // Output deadlines may put the last image before the cap boundary. Keep
      // the existing application-return deadline on every exit, including
      // fallback and exception paths, without adding another frame of latency.
-@@ -474,7 +655,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -474,7 +745,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          std::optional<DiagnosticsClock::time_point> deadline;
          ~SourceCapCompletion() {
              if (deadline)
@@ -6395,7 +6729,7 @@ index 0bc933a..5de5b25 100644
          }
      } sourceCapCompletion{sourceDeadlinePreparation
          ? std::optional{limiterDeadline} : std::nullopt};
-@@ -485,6 +666,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -485,6 +756,7 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
      // slack; control returns to the game no earlier than that same deadline.
      const auto cadenceNow = sourceDeadlinePreparation
          ? std::max(limiterDeadline, presentNow) : presentNow;
@@ -6403,7 +6737,7 @@ index 0bc933a..5de5b25 100644
      PresentInvocation invocation{
          .vk = vk,
          .queue = queue,
-@@ -498,6 +680,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -498,6 +770,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
              ? std::optional{limiterDeadline} : std::nullopt,
      };
      this->recordPresentCadence(cadenceNow);
@@ -6416,7 +6750,7 @@ index 0bc933a..5de5b25 100644
      // Observe every real present, including native ones, so the spacing
      // baseline and its slowdown guard see the application's own cadence.
      logSourceIntervalSpacing(this->diagnosticsState.contextId,
-@@ -505,12 +693,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -505,12 +783,12 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          this->sourceIntervalSpacing.observe(cadenceNow,
              !sourceDeadlinePreparation && !this->steamMenuSuspended &&
              !this->recoveryState.orderedAcquireRecovery.active() &&
@@ -6434,7 +6768,7 @@ index 0bc933a..5de5b25 100644
  
      if (std::exchange(this->replacementWsiPrimePending, false)) {
          if (presentDiagnosticsEnabled()) {
-@@ -889,7 +1077,32 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -889,7 +1167,33 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
      plan.submitSourceCopyDuration = finishPresentDiagnostic(
          sourceCopyStarted
      );
@@ -6443,8 +6777,9 @@ index 0bc933a..5de5b25 100644
 +    // outputs at fixed target times; this call returns without waiting for them.
 +    std::vector<OutputWorker::Job> deferredJobs;
 +    const auto deferredOutputs = bypassGeneratedFrames ? std::nullopt
-+        : this->planDeferredOutputs(plan, lowerNextChain, compositorOutputTiming,
-+            orderedAcquireRecoveryProbe, baseFpsCap, sourceDeadlinePreparation, cadenceNow);
++        : this->planDeferredOutputs(plan, lowerNextChain, compositorOutputTimingOutsideBridge,
++            orderedAcquireRecoveryProbe, baseFpsCap, sourceDeadlinePreparation, cadenceNow,
++            swapchain);
 +    if (deferredOutputs) {
 +        this->realFramePacer.resetOutputs();
 +        invocation.pacedOutputs.reset();
@@ -6468,7 +6803,7 @@ index 0bc933a..5de5b25 100644
              (this->profile.adaptive || plan.scheduledGeneratedFrames.size() ==
                  this->configuredFixedGeneratedFrames) &&
              plan.scheduledGeneratedFrames.size() ==
-@@ -912,8 +1125,13 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -912,8 +1216,13 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
          // timestamps its plan already spaced across this source interval.
          if (!plan.historyWarmupActive && plan.scheduledGeneratedFrames.size() ==
                  plan.requestedGeneratedFrames.size()) {
@@ -6484,7 +6819,7 @@ index 0bc933a..5de5b25 100644
              if (invocation.pacedOutputs)
                  invocation.originalPresentDeadline = invocation.pacedOutputs->at(
                      invocation.pacedOutputs->count - 1);
-@@ -922,6 +1140,19 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
+@@ -922,6 +1231,19 @@ VkResult Swapchain::presentFrame(const vk::Vulkan& vk,
      if (bypassGeneratedFrames)
          return this->presentHistoryOnly(invocation, plan);
      this->bridgeOutputBatchSize = plan.scheduledGeneratedFrames.size() + 1;
@@ -6745,7 +7080,7 @@ index cbcb330..9a31f2d 100644
 +    } catch (...) {}
  }
 diff --git a/engine/mako-render/src/swapchain/swapchain.hpp b/engine/mako-render/src/swapchain/swapchain.hpp
-index 5171854..b7f0711 100644
+index 5171854..70b9c32 100644
 --- a/engine/mako-render/src/swapchain/swapchain.hpp
 +++ b/engine/mako-render/src/swapchain/swapchain.hpp
 @@ -25,6 +25,7 @@
@@ -6797,7 +7132,7 @@ index 5171854..b7f0711 100644
  
              void waitForOutput(std::chrono::steady_clock::time_point deadline) const;
          };
-@@ -563,6 +584,17 @@ namespace mako::layer {
+@@ -563,6 +584,20 @@ namespace mako::layer {
          ls::GameConf profile;
          SwapchainInfo info;
  
@@ -6808,6 +7143,9 @@ index 5171854..b7f0711 100644
 +        bool outputWorkerSuppressed{false};
 +        bool outputWorkerEngaged{false};
 +        bool outputWorkerAnnounced{false};
++        std::chrono::steady_clock::duration outputBridgeLead{};
++        bool outputBridgeMailbox{false};
++        bool outputBridgeDrain{false};
 +        const char* outputWorkerReason{""};
 +        VkSwapchainKHR outputWorkerSwapchain{VK_NULL_HANDLE};
 +        std::shared_ptr<OutputWorker> outputWorker;
@@ -6815,7 +7153,7 @@ index 5171854..b7f0711 100644
          [[nodiscard]] bool applyPendingColorPipeline(const vk::Vulkan& vk);
          [[nodiscard]] bool applyPendingFrameGenerationResources(
              const vk::Vulkan& vk);
-@@ -666,6 +698,34 @@ namespace mako::layer {
+@@ -666,6 +701,34 @@ namespace mako::layer {
          [[nodiscard]] VkResult queuePresentWithRetirementFence(
              const vk::Vulkan& vk, VkQueue queue,
              const VkPresentInfoKHR& presentInfo);
@@ -6845,7 +7183,7 @@ index 5171854..b7f0711 100644
 +            const PresentationFramePlan& plan, const void* lowerNextChain,
 +            bool compositorOutputTiming, bool orderedAcquireRecoveryProbe,
 +            double baseFpsCap, bool sourceDeadlinePreparation,
-+            std::chrono::steady_clock::time_point cadence);
++            std::chrono::steady_clock::time_point cadence, VkSwapchainKHR swapchain);
 +        void noteOutputWorkerState(bool engaged, const char* reason);
          VkResult retireAcquiredImagesAndPresent(const vk::Vulkan& vk,
              VkQueue queue, VkSwapchainKHR swapchain, const void* nextChain,
@@ -7340,24 +7678,27 @@ index 0000000..d4ed12d
 +    return 0;
 +}
 diff --git a/engine/mako-render/tests/profile_update_tests.cpp b/engine/mako-render/tests/profile_update_tests.cpp
-index faadd1c..2200010 100644
+index faadd1c..fea21d3 100644
 --- a/engine/mako-render/tests/profile_update_tests.cpp
 +++ b/engine/mako-render/tests/profile_update_tests.cpp
-@@ -48,6 +48,21 @@ namespace {
+@@ -48,6 +48,24 @@ namespace {
  }
  
  int main() {
 +    {
-+        // lumen-tools (2026): Compare keeps the cap while frame generation is off
++        // lumen-tools (2026): with frame generation off (Compare or scaling only) the written cap
++        // still holds the real frames; the plugin writes 0 where none applies
 +        ls::GameConf compare{};
 +        compare.frame_generation_provisioned = true;
 +        compare.frame_generation_enabled = false;
++        compare.base_fps_cap = 0;
++        expect(effectiveBaseFpsCap(compare) == 0.0, "no written cap, no cap");
 +        compare.base_fps_cap = 30;
-+        expect(effectiveBaseFpsCap(compare) == 0.0, "frame generation off must lift the cap");
++        expect(effectiveBaseFpsCap(compare) == 30.0, "frame generation off keeps the written cap");
 +        compare.frame_generation_compare = true;
 +        expect(effectiveBaseFpsCap(compare) == 30.0, "Compare must keep the base frame rate cap");
 +        compare.frame_generation_provisioned = false;
-+        expect(effectiveBaseFpsCap(compare) == 0.0, "an unprovisioned process has no cap");
++        expect(effectiveBaseFpsCap(compare) == 30.0, "scaling only (no Lossless.dll) keeps the cap");
 +        compare.frame_generation_provisioned = true;
 +        compare.frame_generation_enabled = true;
 +        expect(effectiveBaseFpsCap(compare) == 30.0, "Compare must not change the enabled cap");
@@ -7365,6 +7706,77 @@ index faadd1c..2200010 100644
      for (const auto requested : {ls::FrameGenerationModel::MakoFg, ls::FrameGenerationModel::LosslessScaling}) {
          std::vector<ls::FrameGenerationModel> attempts;
          size_t notices = 0;
+@@ -697,8 +715,10 @@ int main() {
+     aboveTargetCap.frame_generation_enabled = false;
+     const auto dormantNativeOwnership = planProfileUpdate(
+         belowTargetCap, aboveTargetCap, 4, true);
+-    expect(dormantNativeOwnership.decision.action == ProfileUpdateAction::NoRuntimeChange,
+-        "disabled generation must leave native qualification edits dormant");
++    // lumen-tools (2026): with generation off the cap still holds the real frames (scaling only),
++    // so its change applies live
++    expect(dormantNativeOwnership.decision.baseFpsCapChanged,
++        "disabled generation must still apply a changed cap live");
+     expect(!resetGate.pending() && !resetGate.consumeOnResume(),
+         "A fresh policy-reset gate must not invent deferred work");
+     expect(!resetGate.request(true) && resetGate.pending() &&
+@@ -946,12 +966,16 @@ int main() {
+                 "Missing refresh feedback must restore normal caps and the fallback target");
+             auto explicitlyOff = paused;
+             explicitlyOff.frame_generation_enabled = false;
+-            expect(effectiveBaseFpsCap(explicitlyOff, 60) == 0.0,
+-                "Explicit Frame Generation Off must retain its existing all-caps-dormant policy");
++            // lumen-tools (2026): Off keeps only the written manual cap (scaling only)
++            expect(effectiveBaseFpsCap(explicitlyOff, 60) ==
++                    static_cast<double>(explicitlyOff.base_fps_cap),
++                "Explicit Frame Generation Off must keep only the written manual cap");
+             explicitlyOff.frame_generation_enabled = true;
+             explicitlyOff.frame_generation_provisioned = false;
+-            expect(effectiveBaseFpsCap(explicitlyOff, 60) == 0.0,
+-                "An unprovisioned process must not acquire a manual cap through the display guard");
++            // lumen-tools (2026): scaling only without frame generation keeps the written cap
++            expect(effectiveBaseFpsCap(explicitlyOff, 60) ==
++                    static_cast<double>(explicitlyOff.base_fps_cap),
++                "An unprovisioned process keeps only the written manual cap");
+             expect(requested.base_fps_cap == manualCap &&
+                     paused.base_fps_cap == manualCap &&
+                     paused.frame_generation_enabled &&
+@@ -1752,10 +1776,13 @@ int main() {
+     auto disabled = current;
+     disabled.frame_generation_enabled = false;
+     disabled.base_fps_cap = 30;
+-    expect(effectiveBaseFpsCap(disabled) == 0.0,
+-        "Frame Generation Off must make the saved Base FPS Cap dormant");
++    // lumen-tools (2026): the plugin writes the cap only where it applies (scaling only keeps it)
++    expect(effectiveBaseFpsCap(disabled) == 30.0,
++        "Frame Generation Off must keep the written Base FPS Cap");
++    disabled.base_fps_cap = 0;  // frame generation off without scaling: the plugin writes no cap
+     auto enabledWithSavedCap = disabled;
+     enabledWithSavedCap.frame_generation_enabled = true;
++    enabledWithSavedCap.base_fps_cap = 30;
+     decision = classifyProfileUpdate(disabled, enabledWithSavedCap, 3, true);
+     expect(decision.action == ProfileUpdateAction::ApplyLive &&
+             decision.baseFpsCapChanged &&
+@@ -1774,14 +1801,15 @@ int main() {
+     auto unavailableEnablePlan = planProfileUpdate(
+         disabled, unavailableEnableWithCap, 0, false
+     );
+-    expect(unavailableEnablePlan.decision.action ==
+-                ProfileUpdateAction::DeferUntilProcessRestart &&
++    // lumen-tools (2026): the cap applies live, generation waits for the restart
++    expect(unavailableEnablePlan.decision.action == ProfileUpdateAction::ApplyLive &&
++            unavailableEnablePlan.decision.baseFpsCapChanged &&
+             unavailableEnablePlan.decision.processRestartDeferred &&
+-            !unavailableEnablePlan.decision.baseFpsCapChanged &&
+             !unavailableEnablePlan.appliedProfile.frame_generation_enabled &&
+             unavailableEnablePlan.appliedProfile.base_fps_cap == 48 &&
+-            effectiveBaseFpsCap(unavailableEnablePlan.appliedProfile) == 0.0,
+-        "An unavailable generation enable must save its cap dormant until restart");
++            // lumen-tools (2026): meanwhile the written cap holds the real frames
++            effectiveBaseFpsCap(unavailableEnablePlan.appliedProfile) == 48.0,
++        "An unavailable generation enable must defer generation until restart");
+ 
+     next = current;
+     next.flow_scale = 0.75F;
 diff --git a/engine/mako-render/tests/spatial_scaling_policy_tests.cpp b/engine/mako-render/tests/spatial_scaling_policy_tests.cpp
 index cd1dcdf..b34d3e8 100644
 --- a/engine/mako-render/tests/spatial_scaling_policy_tests.cpp

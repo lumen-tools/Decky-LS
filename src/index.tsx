@@ -1,13 +1,5 @@
-import {
-  ButtonItem,
-  DropdownItem,
-  PanelSection,
-  PanelSectionRow,
-  Router,
-  SliderField,
-  ToggleField,
-  staticClasses,
-} from "@decky/ui";
+import { PanelSection, PanelSectionRow, Router, SliderField, ToggleField, staticClasses } from "@decky/ui";
+import { ButtonItem, DropdownItem } from "./menufocus";
 import { callable, definePlugin, toaster } from "@decky/api";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MdAutoAwesomeMotion } from "react-icons/md";
@@ -147,6 +139,20 @@ interface RunningApp {
   shortcut: boolean;
 }
 
+
+// Steam reports no running game for a moment now and then (since its client update of 16.12.2026,
+// e.g. while one of its menus is open). The panel keeps the game until Steam has reported none, or
+// another one, for 4 s: dropping and rebuilding the game's settings took away the control that had
+// the focus, and the press went on to another one ("Remove … from all games").
+let appMissingSince = 0;
+function followApp<T extends { appid: string }>(prev: T | null, now: T | null): T | null {
+  if (prev && now?.appid !== prev.appid) {
+    if (!appMissingSince) appMissingSince = Date.now();
+    if (Date.now() - appMissingSince < 4000) return prev;
+  }
+  appMissingSince = 0;
+  return prev?.appid === now?.appid ? prev : now;
+}
 function currentApp(): RunningApp | null {
   const app = Router.MainRunningApp;
   if (!app || !app.appid) return null;
@@ -642,7 +648,68 @@ function FrameGeneration({
       />
     </PanelSectionRow>
   );
-  if (p.fg === "off") return typeRow;
+  // the method of MangoHud's limiter, or the note that MAKO's own limiter holds the frames
+  const limitMethod = p.limit > 0 && (mangohud ? (
+    <PanelSectionRow>
+      <DropdownItem
+        label="Method"
+        description={p.fg === "off" ? "MangoHud holds the game's frames, in front of scaling." : "MangoHud holds the real frames, in front of frame generation."}
+        disabled={disabled}
+        rgOptions={[
+          { data: "early" as const, label: "Early – smoothest" },
+          { data: "late" as const, label: "Late – lowest latency" },
+        ]}
+        selectedOption={p.limit_method ?? "early"}
+        onChange={(o: { data: "early" | "late" }) => set("limit_method", o.data)}
+      />
+    </PanelSectionRow>
+  ) : (
+    <PanelSectionRow>
+      <div style={{ fontSize: "12px", color: "#b8bcbf" }}>
+        MangoHud is not installed, so MAKO's own limiter holds the {p.fg === "off" ? "game's" : "real"} frames (like Early).
+      </div>
+    </PanelSectionRow>
+  ));
+  if (p.fg === "off") {
+    if (p.scaling === "off") return typeRow;
+    // scaling only: the same limit holds the game's frames (frame generation off)
+    return (
+      <>
+        {typeRow}
+        <PanelSectionRow>
+          <ToggleField
+            label="Frame Rate Limit"
+            disabled={disabled}
+            description={
+              p.limit > 0
+                ? `Scaling only: limits the game to ${p.limit} FPS.`
+                : "Off – the game's frames are not limited."
+            }
+            checked={p.limit > 0}
+            onChange={(on) => set("limit", on ? Math.round(refresh / p.multiplier) : 0)}
+          />
+        </PanelSectionRow>
+        {p.limit > 0 && (
+          <PanelSectionRow>
+            <SliderField
+              label="FPS"
+              disabled={disabled}
+              value={p.limit}
+              min={10}
+              max={Math.max(120, refresh)}
+              step={1}
+              showValue={true}
+              editableValue={true}
+              valueSuffix=" FPS"
+              // like Steam's slider: only frame rates that fit a refresh rate
+              onChange={(n) => set("limit", snapToFit(n, p.limit, 10, Math.max(120, refresh), rates, (f) => f, free), true)}
+            />
+          </PanelSectionRow>
+        )}
+        {limitMethod}
+      </>
+    );
+  }
 
   return (
     <>
@@ -727,28 +794,7 @@ function FrameGeneration({
               />
             </PanelSectionRow>
           )}
-          {p.limit > 0 && mangohud && (
-            <PanelSectionRow>
-              <DropdownItem
-                label="Method"
-                description="MangoHud holds the real frames, in front of frame generation."
-                disabled={disabled}
-                rgOptions={[
-                  { data: "early" as const, label: "Early – smoothest" },
-                  { data: "late" as const, label: "Late – lowest latency" },
-                ]}
-                selectedOption={p.limit_method ?? "early"}
-                onChange={(o: { data: "early" | "late" }) => set("limit_method", o.data)}
-              />
-            </PanelSectionRow>
-          )}
-          {p.limit > 0 && !mangohud && (
-            <PanelSectionRow>
-              <div style={{ fontSize: "12px", color: "#b8bcbf" }}>
-                MangoHud is not installed, so MAKO's own limiter holds the real frames (like Early).
-              </div>
-            </PanelSectionRow>
-          )}
+          {limitMethod}
         </>
       )}
       <CompareToggle
@@ -914,8 +960,12 @@ function MainContent({ openGames }: { openGames: () => void }) {
   const [game, setGame] = useState<GameState | null>(null);
   const [launchOk, setLaunchOk] = useState(true);
   const [conflict, setConflict] = useState<string | null>(null);
-  const [toggleKey, setToggleKey] = useState(0); // a new key draws the toggle anew when a change is refused
-  const [toggling, setToggling] = useState(false);
+  // Nothing in the panel is disabled or drawn anew because of its own press: a control that is
+  // disabled or replaced loses the focus, and Steam then gives the press to another one ("Remove …
+  // from all games"). The toggle shows the wanted state while the change runs; a refused change
+  // sets it back, and that change of its state is what Steam's toggle follows.
+  const [wanted, setWanted] = useState<boolean | null>(null);
+  const busy = useRef(false);
   const [live, setLive] = useState<Live | null>(null);
   const [games, setGames] = useState<GameEntry[]>([]);
   const [cleaning, setCleaning] = useState(false);
@@ -960,7 +1010,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
   useEffect(() => {
     const id = setInterval(() => {
       const a = currentApp();
-      setApp((prev) => (prev?.appid === a?.appid ? prev : a));
+      setApp((prev) => followApp(prev, a));
     }, 1500);
     return () => clearInterval(id);
   }, []);
@@ -1013,14 +1063,17 @@ function MainContent({ openGames }: { openGames: () => void }) {
   }, [app?.appid]);
 
   const toggleGame = async (on: boolean) => {
-    if (!app || !status) return;
-    setToggling(true);
+    if (!app || !status || busy.current) {
+      setWanted(null);
+      return;
+    }
+    busy.current = true;
+    setWanted(on);
     try {
       // only one per game: checked again here (another plugin may have been turned on meanwhile)
       const tool = on ? await conflictFor(app.appid, await readLaunchOptions(app.appid, app.shortcut)) : null;
       if (tool) {
         setConflict(tool);
-        setToggleKey((n) => n + 1); // the toggle goes back
         toaster.toast({ title: "Decky LS", body: `${tool} is on for this game. Turn it off there first – only one per game.` });
         return;
       }
@@ -1033,12 +1086,14 @@ function MainContent({ openGames }: { openGames: () => void }) {
     } catch (e) {
       toaster.toast({ title: "Decky LS", body: String(e) });
     } finally {
-      setToggling(false);
+      busy.current = false;
+      setWanted(null); // the game's state from here on (also when the change was refused)
     }
   };
 
   const removeAll = async () => {
-    if (!status) return;
+    if (!status || busy.current || enabledCount === 0) return;
+    busy.current = true;
     setCleaning(true);
     for (const g of games) {
       try {
@@ -1048,6 +1103,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
       }
       await forgetGame(g.appid);
     }
+    busy.current = false;
     setCleaning(false);
     if (app) setGame(await getGame(app.appid));
     refreshGames();
@@ -1067,7 +1123,9 @@ function MainContent({ openGames }: { openGames: () => void }) {
   const fgOn = enabled && !!prof && prof.fg === "lsfg";
   const adaptive = prof?.mode === "adaptive";
   // frames per second on screen: Adaptive its target, Fixed the limit × multiplier, Compare real frames only
-  const output = fgOn && prof ? (adaptive ? prof.target : prof.limit > 0 ? (game?.compare ? prof.limit : prof.limit * prof.multiplier) : 0) : 0;
+  // scaling only (frame generation off) with a limit: the plugin holds the game, Steam's limit goes off
+  const scalingOnly = enabled && !!prof && prof.fg === "off" && prof.scaling !== "off" && prof.limit > 0;
+  const output = scalingOnly && prof ? prof.limit : fgOn && prof ? (adaptive ? prof.target : prof.limit > 0 ? (game?.compare ? prof.limit : prof.limit * prof.multiplier) : 0) : 0;
   const rates = screenRates(status?.display?.rates ?? [], !!status?.display?.external);
   // the game runs with Decky LS now: what the plugin set in Steam is shown
   const screenLive = !!live && !["no_session", "off", "error"].includes(live.state);
@@ -1097,7 +1155,6 @@ function MainContent({ openGames }: { openGames: () => void }) {
         )}
         <PanelSectionRow>
           <ToggleField
-            key={toggleKey}
             label="Lossless Scaling"
             description={
               app ? (
@@ -1106,13 +1163,13 @@ function MainContent({ openGames }: { openGames: () => void }) {
                 "Start a game to turn Lossless Scaling on for it, or turn it on before the start with Manually activate for game below."
               )
             }
-            checked={enabled}
-            disabled={!app || !ready || toggling || !game || (!enabled && !!conflict)}
+            checked={wanted ?? enabled}
+            disabled={!app || !ready || !game}
             onChange={toggleGame}
           />
         </PanelSectionRow>
         {app && live?.anti_cheat && <AntiCheatNotice plugin="Decky LS" />}
-        {app && enabled && fgOn && (
+        {app && enabled && (fgOn || scalingOnly) && (
           <PanelSectionRow>
             <SteamPart
               output={output}
@@ -1125,11 +1182,11 @@ function MainContent({ openGames }: { openGames: () => void }) {
             />
           </PanelSectionRow>
         )}
-        {app && enabled && fgOn && (
+        {app && enabled && (fgOn || scalingOnly) && (
           <PanelSectionRow>
             <ToggleField
               label="Set Steam's refresh rate"
-              description="While frames are generated: turns Steam's frame limit off and sets the refresh rate that fits the frames on screen (built-in screen)."
+              description="While the plugin limits the game (frame generation, or scaling only): turns Steam's frame limit off and sets the refresh rate that fits the frames on screen (built-in screen)."
               checked={auto}
               onChange={async (on: boolean) => {
                 setAuto(await setSteamAuto(on));
@@ -1202,7 +1259,6 @@ function MainContent({ openGames }: { openGames: () => void }) {
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              disabled={cleaning || enabledCount === 0}
               description={`Lossless Scaling is on in ${enabledCount} game${enabledCount === 1 ? "" : "s"}. This turns it off everywhere and cleans up the launch options – do this before uninstalling the plugin.`}
               onClick={removeAll}
             >

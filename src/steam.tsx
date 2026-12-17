@@ -1,7 +1,7 @@
 // Steam's frame limit and refresh rate while frames are generated: taken over 1:1 from Decky Mango
 // Limiter 1.0.3 (same author, confirmed on the Deck), with the refresh rate fitted to the frames on
 // screen instead of the limit. Same file in Decky Smooth Frames and Decky LS.
-import { Router, findModuleExport } from "@decky/ui";
+import { Router, findModuleExport, findVar } from "@decky/ui";
 import { callable } from "@decky/api";
 import { useEffect, useState } from "react";
 
@@ -56,6 +56,25 @@ export function fittingRefresh(fps: number, rates: number[]): number {
 // their field accessors. Without them the plugin changes nothing in Steam. Every step is logged
 // to the plugin's log, so a failure on a Deck can be found.
 
+// Steam's internals. Since Steam's client update of 16.12.2026 its UI is built with Vite: many of its
+// classes and stores (the performance settings messages, the client settings store) are no longer
+// module exports but variables inside a module, which findModuleExport does not see. Decky Loader 4
+// (@decky/ui 5) finds those with findVar; an older loader has no findVar and only needs the exports.
+function findSteam(filter: (e: any) => any): any {
+  try {
+    const e = findModuleExport(filter);
+    if (e) return e;
+  } catch {
+    /* next */
+  }
+  try {
+    if (typeof findVar === "function") return findVar(filter) ?? undefined;
+  } catch {
+    /* not there */
+  }
+  return undefined;
+}
+
 type MessageClass = (new () => any) & { deserializeBinary?: (data: Uint8Array) => any };
 
 const hasMethods = (e: any, names: string[]) => {
@@ -66,13 +85,16 @@ const hasMethods = (e: any, names: string[]) => {
   }
 };
 
+let classesAt = 0;
+let classesLine = "";
 let classes: { update?: MessageClass; settings?: MessageClass; perApp?: MessageClass; state?: MessageClass } | null = null;
 
 function steamClasses() {
-  if (classes) return classes;
+  if (classes && (Object.values(classes).every(Boolean) || Date.now() - classesAt < 10000)) return classes;
+  classesAt = Date.now();
   const find = (names: string[]): MessageClass | undefined => {
     try {
-      return findModuleExport((e: any) => hasMethods(e, names)) ?? undefined;
+      return findSteam((e: any) => hasMethods(e, names)) ?? undefined;
     } catch {
       return undefined;
     }
@@ -83,7 +105,8 @@ function steamClasses() {
     perApp: find(["set_fps_limit", "set_is_fps_limit_enabled", "set_display_refresh_manual_hz"]),
     state: find(["active_profile_game_id", "current_game_id", "limits", "settings"]),
   };
-  log(`Steam message classes: ${Object.entries(classes).map(([k, v]) => `${k}=${v ? "found" : "missing"}`).join(", ")}`);
+  const line = `Steam message classes: ${Object.entries(classes).map(([k, v]) => `${k}=${v ? "found" : "missing"}`).join(", ")}`;
+  if (line !== classesLine) log((classesLine = line));
   return classes;
 }
 
@@ -125,7 +148,7 @@ function perfStore(): any {
   const w = window as any;
   if (w.SystemPerfStore) return w.SystemPerfStore;
   try {
-    return findModuleExport((e: any) => e?.prototype?.SetSplitScalingScaler && e?.Get)?.Get();
+    return findSteam((e: any) => e?.prototype?.SetSplitScalingScaler && e?.Get)?.Get();
   } catch {
     return null;
   }
@@ -184,6 +207,8 @@ function isRunningGame(gameId: string, appid: string): boolean {
   }
 }
 let pendingSince = 0;
+let zeroApp = ""; // the game the plugin reports no limit for, since zeroSince
+let zeroSince = 0;
 
 // Fills per_app of an update: Steam's frame limit off and the refresh rate. False if a setter is missing.
 function fillPerApp(perApp: any, hz: number): boolean {
@@ -214,7 +239,7 @@ function buildUpdate(gameId: string, hz: number): string | null {
       return req.serializeBase64String();
   }
   const { settings: Settings } = steamClasses();
-  const Update = findModuleExport((e: any) => hasMethods(e, ["set_gameid", "settings_delta"]));
+  const Update = findSteam((e: any) => hasMethods(e, ["set_gameid", "settings_delta"]));
   if (!Update || !Settings) {
     log(`No way to build the message (update class ${Update ? "found" : "missing"})`);
     return null;
@@ -451,7 +476,15 @@ export async function syncSteam() {
     log(`Game ${app.appid}: ${t.limit} FPS on screen (0: no frame generation running or no limit), auto ${t.auto}, external ${t.external}`);
   }
   if (!perfState) perfState = stateFromStore();
-  if (!t.auto || (t.external && !perfState?.vrr) || t.limit <= 0) return clearSteam(app.appid, t.external);
+  // Right after a game start the plugin does not see the game yet (0 for a few seconds): Steam's
+  // defaults (its frame limit on) only once it stays without the plugin's limit for 10 s.
+  if (t.limit > 0) zeroApp = "";
+  else if (zeroApp !== app.appid) {
+    zeroApp = app.appid;
+    zeroSince = Date.now();
+  }
+  if (!t.auto || (t.external && !perfState?.vrr) || t.limit <= 0)
+    return clearSteam(t.limit > 0 || Date.now() - zeroSince >= 10000 ? app.appid : "", t.external);
   // while the slider moves, wait until the frame rate stays the same for 1.5 s
   if (t.limit !== pendingLimit) {
     pendingLimit = t.limit;
@@ -587,7 +620,7 @@ const settingsClassCache = new Map<string, any>();
 
 function clientSettings(): any {
   try {
-    settingsStoreCache ??= findModuleExport((e: any) => e?.clientSettings !== undefined && typeof e?.IsDeferred === "function");
+    settingsStoreCache ??= findSteam((e: any) => e?.clientSettings !== undefined && typeof e?.IsDeferred === "function");
     return settingsStoreCache?.clientSettings ?? null;
   } catch {
     return null;
@@ -596,10 +629,10 @@ function clientSettings(): any {
 
 function writeClientSetting(name: string, value: boolean | number): boolean {
   try {
-    if (!settingsClassCache.has(name))
+    if (!settingsClassCache.get(name))
       settingsClassCache.set(
         name,
-        findModuleExport((e: any) => typeof e?.fromObject === "function" && typeof e?.prototype?.[`set_${name}`] === "function"),
+        findSteam((e: any) => typeof e?.fromObject === "function" && typeof e?.prototype?.[`set_${name}`] === "function"),
       );
     const Cls = settingsClassCache.get(name);
     if (!Cls) {
@@ -815,8 +848,8 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
   return (
     <Note color={TONE.green}>
       {note
-        ? `${note}, kept by the plugin while frames are generated.`
-        : `While frames are generated, the plugin turns Steam's frame limit off and sets ${hz} Hz for ${output} FPS on screen.`}
+        ? `${note}, kept by the plugin while it limits the game.`
+        : `While the plugin limits the game, it turns Steam's frame limit off and sets ${hz} Hz for ${output} FPS on screen.`}
     </Note>
   );
 }

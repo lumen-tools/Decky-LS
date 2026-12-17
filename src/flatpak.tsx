@@ -2,9 +2,10 @@
 // installed and up to date for every runtime version the installed Flatpaks use (backend:
 // "lumen-tools mangohud flatpak" block), always automatically when it starts. "Check now" runs
 // the same at once; the result is shown below it. Same file in all lumen-tools Decky plugins.
-import { ButtonItem, PanelSection, PanelSectionRow } from "@decky/ui";
+import { PanelSection, PanelSectionRow } from "@decky/ui";
+import { ButtonItem } from "./menufocus";
 import { callable } from "@decky/api";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 interface FlatpakState {
   time: number; // seconds since 1970 of the last check, 0 if none yet
@@ -26,18 +27,24 @@ function ago(t: number): string {
 export function MangoFlatpakSection() {
   const [st, setSt] = useState<FlatpakState | null>(null);
   const [busy, setBusy] = useState(false);
+  // not disabled while it checks: a disabled button loses the focus, and Steam then gives the
+  // press to the next one ("Remove … from all games"); a press during the check does nothing
+  const checking = useRef(false);
 
   useEffect(() => {
     getFlatpakState().then(setSt).catch(() => {});
   }, []);
 
   const checkNow = async () => {
+    if (checking.current) return;
+    checking.current = true;
     setBusy(true);
     try {
       setSt(await checkFlatpak());
     } catch (e) {
       setSt({ time: 0, state: "error", text: `The check failed: ${e}` });
     } finally {
+      checking.current = false;
       setBusy(false);
     }
   };
@@ -47,7 +54,6 @@ export function MangoFlatpakSection() {
       <PanelSectionRow>
         <ButtonItem
           layout="below"
-          disabled={busy}
           onClick={checkNow}
           description="For Flatpak apps such as RetroDECK. Checked automatically when the plugin starts."
         >
