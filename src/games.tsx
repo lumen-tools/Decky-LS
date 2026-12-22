@@ -93,6 +93,41 @@ export async function listGames(installed: () => Promise<{ appid: string; name: 
   return [...all.values()].sort((a, b) => b.lastPlayed - a.lastPlayed || a.name.localeCompare(b.name));
 }
 
+// How many of these games are installed, as the list above shows them. Settings and launch options
+// stay when a game is uninstalled (so they are back after installing it again), so a plugin's own
+// list can hold more games than that: `missing` are those, e.g. uninstalled, a removed shortcut or on
+// an SD card that is not in the device.
+export interface GameCount {
+  installed: number;
+  missing: number;
+}
+
+// null until Steam's games are known; if none can be found at all, every game counts as installed.
+export function useGameCount(appids: string[], installed: () => Promise<{ appid: string; name: string }[]>): GameCount | null {
+  const [known, setKnown] = useState<Set<string> | null>(null);
+  useEffect(() => {
+    let stop = false;
+    listGames(installed)
+      .then((list) => !stop && setKnown(new Set(list.map((g) => g.appid))))
+      .catch(() => !stop && setKnown(new Set()));
+    return () => {
+      stop = true;
+    };
+  }, []);
+  return known && countGames(appids, known);
+}
+
+export function countGames(appids: string[], known: Set<string>): GameCount {
+  const ids = [...new Set(appids)];
+  const here = known.size === 0 ? ids.length : ids.filter((id) => known.has(id)).length;
+  return { installed: here, missing: ids.length - here };
+}
+
+// "2 games", "2 games (and 1 not installed)"
+export function gameCountText(c: GameCount): string {
+  return `${c.installed} game${c.installed === 1 ? "" : "s"}${c.missing ? ` (and ${c.missing} not installed)` : ""}`;
+}
+
 export function GamesPage(props: GamesPageProps) {
   const [games, setGames] = useState<ListedGame[] | null>(null);
   const [on, setOn] = useState<Set<string>>(new Set());
