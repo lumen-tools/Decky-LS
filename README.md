@@ -23,7 +23,7 @@ from Steam for LSFG and LS1. It only has to be installed, not started: the plugi
 
 Or turn a game on before you start it: **Manually activate for game** opens a list of the installed
 games (Steam and non-Steam, the most recently played first, with a search). Switch the game on there;
-it then needs no restart. The settings appear as usual once the game runs.
+it then needs no restart and runs with your default profile. The settings appear as usual once the game runs.
 
 **OpenGL games** are not supported: the frame generation layer works only with games that draw with
 Vulkan (Proton turns DirectX 9 to 12 into Vulkan, so most Windows games work). For an OpenGL game,
@@ -33,6 +33,20 @@ games.
 
 Under the toggle you see the game, whether frame generation and scaling are really active, the frame
 rates and the resolutions.
+
+## Default profile and game profiles
+
+While no game runs, the panel shows the **default profile**. A game without its own profile takes a copy of it when it
+starts, and from then on that copy is the game's own profile: changes made in the game stay there, and later changes to the
+default profile do not touch it. LSFG 3.1 is the version in it until you
+choose LSFG 4.0 there.
+
+- **Turning a game off** keeps its profile.
+- **Delete game profile** (in the running game, or in the list under *Manually activate for game*) deletes one game's
+  settings and launch option and turns Decky LS off for it, at once also in a running game (scaling stays on until
+  the game restarts). Turned on again,
+  the game starts from the default profile.
+- **Delete all game profiles** does this for every game. The default profile stays; *Reset default profile* sets it back.
 
 ## Settings
 
@@ -177,7 +191,7 @@ In Flatpak apps this covers MangoHud's limit of the real frames; whether frame g
 
 ## Uninstalling
 
-Press **Remove from all games** first: it removes the launch options. Then uninstall the plugin in Decky.
+Press **Delete all game profiles** first: it removes the launch options. Then uninstall the plugin in Decky.
 
 ## Building
 

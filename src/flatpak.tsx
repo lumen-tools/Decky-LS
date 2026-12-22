@@ -28,7 +28,7 @@ export function MangoFlatpakSection() {
   const [st, setSt] = useState<FlatpakState | null>(null);
   const [busy, setBusy] = useState(false);
   // not disabled while it checks: a disabled button loses the focus, and Steam then gives the
-  // press to the next one ("Remove … from all games"); a press during the check does nothing
+  // press to the next one ("Delete all game profiles"); a press during the check does nothing
   const checking = useRef(false);
 
   useEffect(() => {

@@ -5,10 +5,10 @@
 // Finding the games is adapted from Decky LSFG-VK by Kurt Himebauch (BSD-3-Clause,
 // https://github.com/xXJSONDeruloXx/decky-lsfg-vk): Steam games from the backend (the libraries'
 // appmanifest files), non-Steam games from Steam's shortcuts.
-import { PanelSection, PanelSectionRow, TextField, ToggleField } from "@decky/ui";
+import { ConfirmModal, PanelSection, PanelSectionRow, TextField, ToggleField, showModal } from "@decky/ui";
 import { ButtonItem } from "./menufocus";
 import { toaster } from "@decky/api";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 
 export interface ListedGame {
   appid: string;
@@ -25,6 +25,12 @@ export interface GamesPageProps {
   enabledGames: () => Promise<string[]>;
   // turns the plugin on or off in a game; returns null if it worked, else why not
   setGame: (game: ListedGame, on: boolean) => Promise<string | null>;
+  // the games that have their own profile now
+  ownProfiles: () => Promise<string[]>;
+  // what the question before deleting a game's profile says
+  deleteText: (game: ListedGame) => Promise<string>;
+  // deletes the game's profile and turns the plugin off for it; returns null if it worked, else why not
+  deleteProfile: (game: ListedGame) => Promise<string | null>;
   // one line under the list: what happens when the game starts
   note: string;
   // back to the plugin's settings
@@ -93,17 +99,11 @@ export async function listGames(installed: () => Promise<{ appid: string; name: 
   return [...all.values()].sort((a, b) => b.lastPlayed - a.lastPlayed || a.name.localeCompare(b.name));
 }
 
-// How many of these games are installed, as the list above shows them. Settings and launch options
-// stay when a game is uninstalled (so they are back after installing it again), so a plugin's own
-// list can hold more games than that: `missing` are those, e.g. uninstalled, a removed shortcut or on
-// an SD card that is not in the device.
-export interface GameCount {
-  installed: number;
-  missing: number;
-}
-
-// null until Steam's games are known; if none can be found at all, every game counts as installed.
-export function useGameCount(appids: string[], installed: () => Promise<{ appid: string; name: string }[]>): GameCount | null {
+// How many of these games are installed, as the list shows them. A profile stays when its game is
+// uninstalled (it is back after installing it again; on an SD card that is not in the device it looks
+// the same), but the plugin does not mention those games. null until Steam's games are known; if none
+// can be found at all, every game counts.
+export function useGameCount(appids: string[], installed: () => Promise<{ appid: string; name: string }[]>): number | null {
   const [known, setKnown] = useState<Set<string> | null>(null);
   useEffect(() => {
     let stop = false;
@@ -117,20 +117,29 @@ export function useGameCount(appids: string[], installed: () => Promise<{ appid:
   return known && countGames(appids, known);
 }
 
-export function countGames(appids: string[], known: Set<string>): GameCount {
+export function countGames(appids: string[], known: Set<string>): number {
   const ids = [...new Set(appids)];
-  const here = known.size === 0 ? ids.length : ids.filter((id) => known.has(id)).length;
-  return { installed: here, missing: ids.length - here };
+  return known.size === 0 ? ids.length : ids.filter((id) => known.has(id)).length;
 }
 
-// "2 games", "2 games (and 1 not installed)"
-export function gameCountText(c: GameCount): string {
-  return `${c.installed} game${c.installed === 1 ? "" : "s"}${c.missing ? ` (and ${c.missing} not installed)` : ""}`;
+export function gameCountText(n: number): string {
+  return `${n} game${n === 1 ? "" : "s"}`;
+}
+
+// The question before a profile is deleted (one game's or all).
+export function askDelete(title: string, text: string, onDelete: () => void) {
+  showModal(
+    <ConfirmModal strTitle={title} strDescription={text} strOKButtonText="Delete" strCancelButtonText="Cancel" onOK={onDelete} />,
+  );
 }
 
 export function GamesPage(props: GamesPageProps) {
   const [games, setGames] = useState<ListedGame[] | null>(null);
   const [on, setOn] = useState<Set<string>>(new Set());
+  const [own, setOwn] = useState<Set<string>>(new Set());
+  // a "Delete game profile" button stays where it is after its press: a button that goes away loses
+  // the focus, and Steam then gives the press to another control
+  const [deletable, setDeletable] = useState<Set<string>>(new Set());
   const [problem, setProblem] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
   const [shown, setShown] = useState(PAGE);
@@ -147,7 +156,43 @@ export function GamesPage(props: GamesPageProps) {
       .enabledGames()
       .then((ids) => setOn(new Set(ids)))
       .catch(() => {});
+    refreshOwn();
   }, []);
+
+  const refreshOwn = async () => {
+    try {
+      const ids = await props.ownProfiles();
+      setOwn(new Set(ids));
+      setDeletable((cur) => new Set([...cur, ...ids]));
+    } catch {
+      /* keep the last state */
+    }
+  };
+
+  const remove = async (g: ListedGame) => {
+    if (working.current || !own.has(g.appid)) return;
+    const text = await props.deleteText(g).catch(() => `The settings of ${g.name} are deleted.`);
+    askDelete("Delete game profile?", text, async () => {
+      if (working.current) return;
+      working.current = true;
+      try {
+        const why = await props.deleteProfile(g);
+        if (why) toaster.toast({ title: props.plugin, body: `${g.name}: ${why}` });
+        setOn(new Set(await props.enabledGames()));
+        await refreshOwn();
+      } catch (e) {
+        toaster.toast({ title: props.plugin, body: String(e) });
+      } finally {
+        working.current = false;
+      }
+    });
+  };
+
+  const stateText = (g: ListedGame): string | undefined => {
+    if (own.has(g.appid)) return on.has(g.appid) ? "On. Has its own profile." : "Off. Its profile is kept.";
+    if (on.has(g.appid)) return "On from the next start. Then takes the default profile.";
+    return g.shortcut ? "Non-Steam game" : undefined;
+  };
 
   const matching = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -176,6 +221,7 @@ export function GamesPage(props: GamesPageProps) {
       });
       if (why) toaster.toast({ title: props.plugin, body: `${g.name}: ${why}` });
       setOn(new Set(await props.enabledGames())); // refused: the toggle goes back
+      await refreshOwn();
     } catch (e) {
       toaster.toast({ title: props.plugin, body: String(e) });
       setOn(new Set(await props.enabledGames().catch(() => [] as string[])));
@@ -207,6 +253,7 @@ export function GamesPage(props: GamesPageProps) {
       }
       setProblem(probs);
       setOn(new Set(await props.enabledGames()));
+      await refreshOwn();
       toaster.toast({
         title: props.plugin,
         body:
@@ -272,22 +319,25 @@ export function GamesPage(props: GamesPageProps) {
           </PanelSectionRow>
         )}
         {matching.slice(0, shown).map((g) => (
-          <PanelSectionRow key={g.appid}>
+          <Fragment key={g.appid}>
+          <PanelSectionRow>
             <ToggleField
               label={g.name}
               description={
-                problem[g.appid] ? (
-                  <span style={{ color: "#d6a01d" }}>{problem[g.appid]}</span>
-                ) : on.has(g.appid) ? (
-                  "On from the next start."
-                ) : g.shortcut ? (
-                  "Non-Steam game"
-                ) : undefined
+                problem[g.appid] ? <span style={{ color: "#d6a01d" }}>{problem[g.appid]}</span> : stateText(g)
               }
               checked={on.has(g.appid)}
               onChange={(v: boolean) => toggle(g, v)}
             />
           </PanelSectionRow>
+          {deletable.has(g.appid) && (
+            <PanelSectionRow>
+              <ButtonItem layout="below" onClick={() => remove(g)}>
+                {own.has(g.appid) ? "Delete game profile" : "Profile deleted"}
+              </ButtonItem>
+            </PanelSectionRow>
+          )}
+          </Fragment>
         ))}
         {matching.length > shown && (
           <PanelSectionRow>

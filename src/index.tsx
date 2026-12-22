@@ -14,7 +14,7 @@ import {
   syncSteam,
   useSteamNote,
 } from "./steam";
-import { gameCountText, GamesPage, ListedGame, OpenGamesButton, useGameCount } from "./games";
+import { askDelete, gameCountText, GamesPage, ListedGame, OpenGamesButton, useGameCount } from "./games";
 import { MangoFlatpakSection } from "./flatpak";
 
 // ---------------------------------------------------------------------------------------------
@@ -58,6 +58,7 @@ interface Status {
 interface GameState {
   appid: string;
   enabled: boolean;
+  own: boolean; // the game has its own profile (else it takes the default profile when it starts)
   profile: Profile;
   // Compare (A/B) is on for the running session
   compare: boolean;
@@ -67,6 +68,7 @@ interface GameEntry {
   appid: string;
   name: string;
   enabled: boolean;
+  own: boolean;
 }
 
 type LiveState =
@@ -121,11 +123,12 @@ interface Live {
 const getStatus = callable<[], Status>("get_status");
 const repairEngine = callable<[], { ok: boolean; error?: string }>("repair_engine");
 const getGame = callable<[string], GameState>("get_game");
-const setGameEnabled = callable<[string, string, boolean], GameState>("set_game_enabled");
+const setGameEnabled = callable<[appid: string, name: string, on: boolean, running: boolean], GameState>("set_game_enabled");
 const setGameProfile = callable<[string, Profile], GameState>("set_game_profile");
-const resetGameProfile = callable<[string], GameState>("reset_game_profile");
+const getDefaultProfile = callable<[], Profile>("get_default_profile");
+const setDefaultProfile = callable<[Profile | null], Profile>("set_default_profile");
 const setCompare = callable<[string, boolean], GameState>("set_compare");
-const forgetGame = callable<[string], boolean>("forget_game");
+const deleteGame = callable<[string], GameState>("delete_game");
 const listGames = callable<[], GameEntry[]>("list_games");
 const getLiveStatus = callable<[string], Live>("get_live_status");
 const installedGames = callable<[], { appid: string; name: string }[]>("installed_games");
@@ -147,7 +150,7 @@ interface RunningApp {
 // Steam reports no running game for a moment now and then (since its client update of 16.12.2026,
 // e.g. while one of its menus is open). The panel keeps the game until Steam has reported none, or
 // another one, for 4 s: dropping and rebuilding the game's settings took away the control that had
-// the focus, and the press went on to another one ("Remove … from all games").
+// the focus, and the press went on to another one ("Delete all game profiles").
 let appMissingSince = 0;
 function followApp<T extends { appid: string }>(prev: T | null, now: T | null): T | null {
   if (prev && now?.appid !== prev.appid) {
@@ -617,7 +620,6 @@ function FrameGeneration({
   profile,
   refresh,
   onChange,
-  onReset,
   compare,
   running,
   onCompare,
@@ -627,7 +629,9 @@ function FrameGeneration({
   free,
   lsfg40,
   runningModel,
+  forNew,
 }: {
+  forNew?: boolean; // the default profile: no game runs with it
   lsfg40?: boolean | null;
   runningModel?: string | null; // the LSFG model of the running game
   rates: number[];
@@ -637,7 +641,6 @@ function FrameGeneration({
   profile: Profile;
   refresh: number;
   onChange: (p: Profile) => void;
-  onReset: () => void;
   compare: boolean;
   running: boolean;
   onCompare: (on: boolean) => void;
@@ -650,7 +653,11 @@ function FrameGeneration({
         label="Type"
           disabled={disabled}
         description={
-          p.fg !== "lsfg"
+          forNew
+            ? p.fg === "lsfg" && p.lsfg_model === "4.0" && lsfg40 === false
+              ? "Your Lossless Scaling has no LSFG 4.0, so LSFG 3.1 runs. Update it in Steam (3.3 or newer, no beta branch)."
+              : "The LSFG version new games start with."
+            : p.fg !== "lsfg"
             ? "Off – real frames only. Switches instantly while the game runs."
             : p.lsfg_model === "4.0" && lsfg40 === false
               ? "Your Lossless Scaling has no LSFG 4.0, so LSFG 3.1 runs. Update it in Steam (3.3 or newer, no beta branch)."
@@ -819,6 +826,7 @@ function FrameGeneration({
           {limitMethod}
         </>
       )}
+      {!forNew && (
       <CompareToggle
         limit={adaptive ? p.target : p.limit}
         adaptive={adaptive}
@@ -827,6 +835,7 @@ function FrameGeneration({
         running={running}
         onCompare={onCompare}
       />
+      )}
       <PanelSectionRow>
         <SliderField
           label="Flow Scale"
@@ -851,11 +860,6 @@ function FrameGeneration({
           />
         </PanelSectionRow>
       )}
-      <PanelSectionRow>
-        <ButtonItem layout="below" onClick={onReset}>
-          Reset to defaults
-        </ButtonItem>
-      </PanelSectionRow>
     </>
   );
 }
@@ -962,7 +966,32 @@ async function setGameFromList(g: ListedGame, on: boolean): Promise<string | nul
   }
   const ok = await applyLaunchOptions(g.appid, status.wrapper, on);
   if (!ok) return "could not change the launch options.";
-  await setGameEnabled(g.appid, g.name, on);
+  await setGameEnabled(g.appid, g.name, on, currentApp()?.appid === g.appid);
+  return null;
+}
+
+// Scaling cannot leave a running game: said when the plugin is turned off or a profile is deleted.
+const SCALING_STAYS = "Scaling stays on until you restart the game.";
+const scalingRuns = (live: Live | null) => !!live?.scaling?.active;
+
+async function deleteTextFor(appid: string, name: string): Promise<string> {
+  const live = await getLiveStatus(appid).catch(() => null);
+  const running = !!live && !["no_session", "error"].includes(live.state);
+  return (
+    `The settings of ${name} are deleted and Decky LS is turned off for it` +
+    (running ? " now. The game keeps running. " : ". ") +
+    (scalingRuns(live) ? `${SCALING_STAYS} ` : "") +
+    "Turned on again, it starts from your default profile."
+  );
+}
+
+// Deletes one game's profile: its settings and launch option go, the plugin is off for it.
+async function deleteProfileOf(appid: string, shortcut: boolean): Promise<string | null> {
+  const status = await getStatus();
+  const opts = await readLaunchOptions(appid, shortcut);
+  if (hasWrapper(opts, status.wrapper) && !(await applyLaunchOptions(appid, status.wrapper, false)))
+    return "could not change the launch options.";
+  await deleteGame(appid);
   return null;
 }
 
@@ -974,8 +1003,79 @@ function GamesView({ onBack }: { onBack: () => void }) {
       installed={() => installedGames()}
       enabledGames={async () => (await listGames()).filter((g) => g.enabled).map((g) => g.appid)}
       setGame={setGameFromList}
-      note="Turned on before it starts, a game uses Decky LS from its first start. Settings appear once it runs."
+      ownProfiles={async () => (await listGames()).filter((g) => g.own).map((g) => g.appid)}
+      deleteText={(g) => deleteTextFor(g.appid, g.name)}
+      deleteProfile={(g) => deleteProfileOf(g.appid, g.shortcut)}
+      note="Turned on here, a game runs with Decky LS from its next start, with your default profile. That copy is then its own profile."
     />
+  );
+}
+
+const FG_KEYS: (keyof Profile)[] = ["fg", "lsfg_model", "mode", "multiplier", "target", "flow_scale", "performance", "limit", "limit_method"];
+const SCALING_KEYS: (keyof Profile)[] = ["scaling", "scale_mode", "scale_factor", "sharpness"];
+
+// The default profile, edited while no game runs: a game without its own profile takes it when it
+// starts, and that copy is the game's own from then on.
+function DefaultProfile({ status, rates, free }: { status: Status | null; rates: number[]; free: boolean }) {
+  const [profile, setProfile] = useState<Profile | null>(null);
+  // the two sections save independently: each sends only its own keys on top of the latest profile
+  const latest = useRef<Profile | null>(null);
+  const seq = useRef(0);
+  const show = (p: Profile) => {
+    latest.current = p;
+    setProfile(p);
+  };
+  useEffect(() => {
+    getDefaultProfile().then(show).catch(() => {});
+  }, []);
+  const save = (keys: (keyof Profile)[]) => async (p: Profile) => {
+    if (!latest.current) return;
+    const merged = { ...latest.current } as Record<string, unknown>;
+    for (const k of keys) merged[k] = p[k];
+    latest.current = merged as unknown as Profile;
+    const mine = ++seq.current;
+    const saved = await setDefaultProfile(latest.current);
+    if (mine === seq.current) show(saved); // else a newer save is on its way: its answer counts
+  };
+  if (!profile) return null;
+  return (
+    <>
+      <PanelSection title="Default profile">
+        <PanelSectionRow>
+          <div style={{ fontSize: "12px", color: "#b8bcbf" }}>
+            A game without its own profile takes these settings when it starts. From then on they are that game's own profile
+            and are changed in the game. Changes here do not touch games that already have a profile.
+          </div>
+        </PanelSectionRow>
+        <FrameGeneration
+          forNew
+          mangohud={!!status?.mangohud}
+          profile={profile}
+          refresh={rates[rates.length - 1] ?? status?.refresh ?? 60}
+          lsfg40={status?.lsfg40}
+          rates={rates}
+          free={free}
+          onChange={save(FG_KEYS)}
+          compare={false}
+          running={false}
+          onCompare={() => {}}
+        />
+      </PanelSection>
+      <PanelSection title="Default profile: Scaling">
+        <Scaling profile={profile} onChange={save(SCALING_KEYS)} />
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            onClick={async () => {
+              ++seq.current;
+              show(await setDefaultProfile(null));
+            }}
+          >
+            Reset default profile
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+    </>
   );
 }
 
@@ -1000,8 +1100,13 @@ function MainContent({ openGames }: { openGames: () => void }) {
     getSteamAuto().then(setAuto).catch(() => {});
   }, []);
   const enabledIds = games.filter((g) => g.enabled).map((g) => g.appid);
-  const enabledCount = enabledIds.length; // uninstalled games too: "Remove from all games" cleans them up as well
   const gameCount = useGameCount(enabledIds, installedGames);
+  // the button stays where it is after its press (see above), until another game runs
+  const [hadProfile, setHadProfile] = useState(false);
+  useEffect(() => setHadProfile(false), [app?.appid]);
+  useEffect(() => {
+    if (game?.own) setHadProfile(true);
+  }, [game?.own]);
   // the two sections save independently: each sends only its own keys on top of the latest profile
   const gameRef = useRef<GameState | null>(null);
   gameRef.current = game;
@@ -1022,8 +1127,6 @@ function MainContent({ openGames }: { openGames: () => void }) {
       if (seq === saveSeq.current) sentProfile.current = null;
     }
   };
-  const FG_KEYS: (keyof Profile)[] = ["fg", "lsfg_model", "mode", "multiplier", "target", "flow_scale", "performance", "limit", "limit_method"];
-  const SCALING_KEYS: (keyof Profile)[] = ["scaling", "scale_mode", "scale_factor", "sharpness"];
 
   const refreshStatus = useCallback(async () => setStatus(await getStatus()), []);
   const refreshGames = useCallback(async () => setGames(await listGames()), []);
@@ -1105,7 +1208,8 @@ function MainContent({ openGames }: { openGames: () => void }) {
         return;
       }
       const ok = await applyLaunchOptions(app.appid, status.wrapper, on);
-      setGame(await setGameEnabled(app.appid, app.name, on));
+      setGame(await setGameEnabled(app.appid, app.name, on, true));
+      if (!on && scalingRuns(live)) toaster.toast({ title: "Decky LS", body: SCALING_STAYS });
       setTimeout(async () => setLive(await getLiveStatus(app.appid)), 800);
       setLaunchOk(on ? ok : true);
       if (on && !ok) toaster.toast({ title: "Decky LS", body: "Could not set the launch option." });
@@ -1118,23 +1222,52 @@ function MainContent({ openGames }: { openGames: () => void }) {
     }
   };
 
-  const removeAll = async () => {
-    if (!status || busy.current || enabledCount === 0) return;
-    busy.current = true;
-    setCleaning(true);
-    for (const g of games) {
+  // the running game's profile
+  const deleteThis = async () => {
+    if (!app || busy.current || !game?.own) return;
+    askDelete("Delete game profile?", await deleteTextFor(app.appid, app.name), async () => {
+      if (busy.current) return;
+      busy.current = true;
       try {
-        await applyLaunchOptions(g.appid, status.wrapper, false);
-      } catch {
-        /* app may be uninstalled: forget it anyway */
+        const why = await deleteProfileOf(app.appid, app.shortcut);
+        if (why) toaster.toast({ title: "Decky LS", body: why });
+        setGame(await getGame(app.appid));
+        setLaunchOk(true);
+        setTimeout(async () => setLive(await getLiveStatus(app.appid)), 800);
+        refreshGames();
+      } catch (e) {
+        toaster.toast({ title: "Decky LS", body: String(e) });
+      } finally {
+        busy.current = false;
       }
-      await forgetGame(g.appid);
-    }
-    busy.current = false;
-    setCleaning(false);
-    if (app) setGame(await getGame(app.appid));
-    refreshGames();
-    toaster.toast({ title: "Decky LS", body: "Lossless Scaling removed from all games." });
+    });
+  };
+
+  // every game, also uninstalled ones: settings and launch options go
+  const deleteAll = () => {
+    if (!status || busy.current || games.length === 0) return;
+    askDelete(
+      "Delete all game profiles?",
+      `The settings of all games are deleted and Decky LS is turned off for them. Your default profile stays.${scalingRuns(live) ? ` ${SCALING_STAYS}` : ""}`,
+      async () => {
+        if (busy.current) return;
+        busy.current = true;
+        setCleaning(true);
+        for (const g of games) {
+          try {
+            await applyLaunchOptions(g.appid, status.wrapper, false);
+          } catch {
+            /* the game may be uninstalled: delete its profile anyway */
+          }
+          await deleteGame(g.appid).catch(() => {});
+        }
+        busy.current = false;
+        setCleaning(false);
+        if (app) setGame(await getGame(app.appid));
+        refreshGames();
+        toaster.toast({ title: "Decky LS", body: "All game profiles deleted." });
+      },
+    );
   };
 
   const doRepair = async () => {
@@ -1252,7 +1385,6 @@ function MainContent({ openGames }: { openGames: () => void }) {
             lsfg40={status?.lsfg40}
             runningModel={live?.lsfg_fallback ? null : live?.lsfg_model}
             onChange={saveKeys(FG_KEYS)}
-            onReset={async () => setGame(await resetGameProfile(app.appid))}
             compare={game.compare}
             running={!!live && !["no_session", "off", "error"].includes(live.state)}
             onCompare={async (on) => {
@@ -1278,9 +1410,25 @@ function MainContent({ openGames }: { openGames: () => void }) {
         </PanelSection>
       )}
 
+      {app && game && (game.own || hadProfile) && (
+        <PanelSection>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              description={game.own && !game.enabled ? "Off. This game's profile is kept." : undefined}
+              onClick={deleteThis}
+            >
+              {game.own ? "Delete game profile" : "Profile deleted"}
+            </ButtonItem>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
+      {!app && ready && <DefaultProfile status={status} rates={rates} free={!!status?.display?.external || steamNote.vrr} />}
+
       <OpenGamesButton
         onOpen={openGames}
-        description={`Turn Decky LS on for a game before it starts: no restart needed.${gameCount ? ` On in ${gameCountText(gameCount)}.` : ""}`}
+        description={`Turn Decky LS on for a game before it starts, or delete its profile.${gameCount ? ` On in ${gameCountText(gameCount)}.` : ""}`}
       />
       <MangoFlatpakSection />
 
@@ -1288,10 +1436,10 @@ function MainContent({ openGames }: { openGames: () => void }) {
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              description={`${gameCount ? `Lossless Scaling is on in ${gameCountText(gameCount)}. ` : ""}This turns it off everywhere and cleans up the launch options – do this before uninstalling the plugin.`}
-              onClick={removeAll}
+              description="Deletes every game's settings and launch options. Your default profile stays. Do this before uninstalling the plugin."
+              onClick={deleteAll}
             >
-              {cleaning ? "Removing…" : enabledCount === 0 ? "No game has Decky LS" : "Remove from all games"}
+              {cleaning ? "Deleting…" : games.length === 0 ? "No game profiles" : "Delete all game profiles"}
             </ButtonItem>
           </PanelSectionRow>
         </PanelSection>

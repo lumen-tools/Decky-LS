@@ -1153,7 +1153,14 @@ def profile_to_toml(appid: str, game: dict, dll_found: bool = True, compare: boo
 
 class Store:
     def __init__(self):
-        self.data = {"games": {}, "steam_auto": True}
+        # games: {appid: {name, enabled, profile, changed, own, since}}. Every game has its own profile:
+        # a game turned on for the first time takes the default profile when it starts, and that copy is
+        # its own from then on. Until then own is False and profile follows the default profile.
+        # default_profile: what the user changed in it; the rest are the plugin's own defaults, which
+        # follow the screen.
+        self.data = {"games": {}, "steam_auto": True, "default_profile": {}}
+        # deleted while the game runs: written as off until it ends, so it stops at once
+        self.leaving = {}
         # Compare (A/B): real frames only at the same limit, for the running session only
         self.compare = {}  # appid -> session start
 
@@ -1186,13 +1193,21 @@ class Store:
                 # the test build before 1.0.0 started Flow Scale at 80 %: move untouched profiles to 100 %
                 raw_profile = {**raw_profile, "flow_scale": DEFAULT_PROFILE["flow_scale"]}
             changed = g.get("changed", 0)
+            since = g.get("since", 0)
             games[str(appid)] = {
                 "name": str(g.get("name") or "")[:200],
                 "enabled": bool(g.get("enabled", True)),
                 "profile": sanitize_profile(raw_profile),
                 "changed": changed if isinstance(changed, (int, float)) else 0,
+                # up to 1.7.4 every game had its own settings from the moment it was turned on
+                "own": g.get("own", True) is not False,
+                "since": since if isinstance(since, (int, float)) else 0,
             }
         self.data["games"] = games
+        stored = raw.get("default_profile")
+        if isinstance(stored, dict):
+            clean = sanitize_profile({**default_profile(), **stored})
+            self.data["default_profile"] = {k: clean[k] for k in stored if k in clean}
         # the plugin sets Steam's frame limit and refresh rate while frames are generated
         self.data["steam_auto"] = raw.get("steam_auto", True) is not False
 
@@ -1202,9 +1217,79 @@ class Store:
 
     def effective_profile(self, appid: str) -> dict:
         g = self.data["games"].get(appid)
-        return g["profile"] if g else default_profile()
+        return g["profile"] if g else self.default_profile()
+
+    def default_profile(self) -> dict:
+        return sanitize_profile({**default_profile(), **self.data["default_profile"]})
+
+    def set_default_profile(self, profile):
+        """profile: the whole edited profile; None: back to the plugin's own defaults."""
+        self.settle()  # games started meanwhile keep the default profile they started with
+        base = default_profile()
+        new = sanitize_profile(profile) if profile is not None else base
+        self.data["default_profile"] = {k: v for k, v in new.items() if v != base[k]}
+        self.settle()
+
+    def settle(self) -> bool:
+        """A game without its own profile that was started since it was turned on now has one: the
+        default profile as it was then. The others follow the default profile."""
+        changed = False
+        for appid, g in self.data["games"].items():
+            if g["own"]:
+                continue
+            sess = _read_session(appid)
+            if g["enabled"] and sess and sess["on"] and sess["start"] >= int(g["since"]):
+                g["own"] = changed = True
+            elif g["profile"] != self.default_profile():
+                g["profile"] = self.default_profile()
+                changed = True
+        return changed
+
+    def turn_on(self, appid: str, name: str, enabled: bool, running: bool):
+        """running: turned on in the running game, which takes the default profile at once."""
+        games = self.data["games"]
+        g = games.get(appid)
+        if g is None:
+            if not enabled:
+                return
+            g = games[appid] = {"name": "", "enabled": False, "profile": self.default_profile(), "changed": 0,
+                                "own": False, "since": 0}
+            old = self.leaving.pop(appid, None)
+            if old:
+                # deleted and turned on again in the same session: a restart only if the default
+                # profile differs in something that is read at the game's start
+                differs = any(old["profile"][k] != g["profile"][k] for k in RESTART_KEYS)
+                g["changed"] = time.time() if differs else old["changed"]
+        g["name"] = str(name or g["name"])[:200]
+        if enabled and not g["enabled"]:
+            g["since"] = int(time.time())
+        g["enabled"] = bool(enabled)
+        if enabled and running:
+            g["own"] = True
+        if not enabled:
+            self.compare.pop(appid, None)
+            if not g["own"]:
+                del games[appid]  # never started: there is no profile to keep
+
+    def delete(self, appid: str):
+        """The game's profile is gone and the plugin is off for it."""
+        g = self.data["games"].pop(appid, None)
+        self.compare.pop(appid, None)
+        if g and self._runs(appid):
+            self.leaving[appid] = {**g, "enabled": False}
+
+    @staticmethod
+    def _runs(appid: str) -> bool:
+        sess = _read_session(appid)
+        return bool(sess and _game_running(appid, sess))
+
+    def written_games(self) -> dict:
+        """The games the configuration files are written for."""
+        self.leaving = {a: g for a, g in self.leaving.items() if a not in self.data["games"] and self._runs(a)}
+        return {**self.leaving, **self.data["games"]}
 
     def write_config(self):
+        games = self.written_games()
         dll = find_lossless_dll()
         parts = [
             f"# Generated by {PLUGIN_NAME}. Edits are overwritten; use the plugin instead.",
@@ -1216,14 +1301,14 @@ class Store:
         if dll:
             parts.append(f"dll = {_toml_str(dll)}")
         mango = mangohud_layer() is not None
-        for appid, g in sorted(self.data["games"].items()):
+        for appid, g in sorted(games.items()):
             parts += ["", profile_to_toml(appid, g, bool(dll), self.compare_active(appid), mango).rstrip("\n")]
             if mango:
                 write_in_place(mangohud_conf_path(appid),
                                mangohud_conf_text(mangohud_limit(g), sanitize_profile(g["profile"])["limit_method"]))
         _write_if_changed(CONF_PATH, ("\n".join(parts) + "\n").encode("utf-8"))
         os.makedirs(GAMES_DIR, exist_ok=True)
-        for appid, g in self.data["games"].items():
+        for appid, g in games.items():
             on = g["enabled"]
             _write_if_changed(os.path.join(GAMES_DIR, appid), b"1\n" if on else b"0\n")
             # the wrapper loads MangoHud in front of MAKO when this file names its settings
@@ -1236,7 +1321,7 @@ class Store:
                 except OSError:
                     pass
         for name in os.listdir(GAMES_DIR):
-            if name.isdigit() and name not in self.data["games"]:
+            if name.isdigit() and name not in games:
                 _write_if_changed(os.path.join(GAMES_DIR, name), b"0\n")
         self.tell_others()
 
@@ -1776,6 +1861,7 @@ class Plugin:
         asyncio.get_running_loop().create_task(self._mangohud_flatpak_auto())
         self.store = Store()
         self.store.load()
+        self.store.settle()
         self._lock = asyncio.Lock()
         self.engine_error = None
         try:
@@ -1967,7 +2053,8 @@ class Plugin:
 
     def _game_view(self, appid: str) -> dict:
         g = self.store.data["games"].get(appid)
-        return {"appid": appid, "enabled": bool(g and g["enabled"]), "profile": self.store.effective_profile(appid),
+        return {"appid": appid, "enabled": bool(g and g["enabled"]), "own": bool(g and g["own"]),
+                "profile": self.store.effective_profile(appid),
                 "compare": self.store.compare_active(appid)}
 
     async def set_compare(self, appid, on: bool) -> dict:
@@ -2003,19 +2090,26 @@ class Plugin:
                    for e in await self._run(shared_game, "ls-deck", appid))
 
     async def get_game(self, appid) -> dict:
+        if self.store.settle():
+            await self._run(self.store.save)
         return self._game_view(valid_appid(appid))
 
-    async def set_game_enabled(self, appid, name: str, enabled: bool) -> dict:
+    async def set_game_enabled(self, appid, name: str, enabled: bool, running: bool = False) -> dict:
+        """running: switched in the running game (its panel), not in the list before its start."""
         appid = valid_appid(appid)
-        g = self.store.data["games"].setdefault(
-            appid, {"name": "", "enabled": False, "profile": default_profile(), "changed": 0}
-        )
-        g["name"] = str(name or g["name"])[:200]
-        g["enabled"] = bool(enabled)
-        if not g["enabled"]:
-            self.store.compare.pop(appid, None)
+        self.store.settle()
+        self.store.turn_on(appid, name, bool(enabled), bool(running))
         await self._run(self.store.save)
         return self._game_view(appid)
+
+    async def get_default_profile(self) -> dict:
+        return self.store.default_profile()
+
+    async def set_default_profile(self, profile) -> dict:
+        """The profile a game without its own takes when it starts. None: the plugin's defaults."""
+        self.store.set_default_profile(profile)
+        await self._run(self.store.save)
+        return self.store.default_profile()
 
     async def set_game_profile(self, appid, profile: dict) -> dict:
         appid = valid_appid(appid)
@@ -2027,37 +2121,32 @@ class Plugin:
             if any(new[k] != g["profile"][k] for k in RESTART_KEYS):
                 g["changed"] = time.time()
             g["profile"] = new
+            g["own"] = True
             if not compare_possible(g):
                 self.store.compare.pop(appid, None)  # nothing left to compare against
             await self._run(self.store.save)
         return self._game_view(appid)
 
-    async def reset_game_profile(self, appid) -> dict:
-        # the Frame Generation section's reset: scaling keeps its own settings
+    async def delete_game(self, appid) -> dict:
+        """Deletes the game's profile and turns the plugin off for it."""
         appid = valid_appid(appid)
-        fresh = default_profile()
-        cur = self.store.effective_profile(appid)
-        for key in ("fg", "lsfg_model", "scaling", "scale_mode", "scale_factor", "sharpness"):
-            fresh[key] = cur[key]
-        return await self.set_game_profile(appid, fresh)
-
-    async def forget_game(self, appid) -> bool:
-        appid = valid_appid(appid)
-        self.store.data["games"].pop(appid, None)
+        self.store.delete(appid)
         await self._run(self.store.save)
-        return True
+        return self._game_view(appid)
 
     async def list_games(self) -> list:
+        if self.store.settle():
+            await self._run(self.store.save)
         games = [
-            {"appid": a, "name": g["name"], "enabled": g["enabled"]}
+            {"appid": a, "name": g["name"], "enabled": g["enabled"], "own": g["own"]}
             for a, g in sorted(self.store.data["games"].items(), key=lambda kv: kv[1]["name"].lower())
         ]
         # games whose launch options in Steam still call the wrapper, also if the plugin's list
-        # lost them: "Remove from all games" finds them too
+        # lost them: "Delete all game profiles" cleans them up too
         known = {g["appid"] for g in games}
         for appid in await self._run(games_with_launch_option_part, "ls-deck-run"):
             if appid not in known:
-                games.append({"appid": appid, "name": "", "enabled": True})
+                games.append({"appid": appid, "name": "", "enabled": True, "own": False})
         return games
 
     # --- Steam's frame limit and refresh rate, set by the frontend to fit the frames on screen
