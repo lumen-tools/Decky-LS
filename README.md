@@ -2,7 +2,7 @@
 
 *Formerly LS Deck.* Updating from LS Deck keeps everything: it is the same plugin under a new name.
 
-Lossless Scaling frame generation (LSFG 3.1) and scaling on SteamOS devices (Steam Deck, Legion Go S, Steam Machine …), as a Decky plugin, with the
+Lossless Scaling frame generation (LSFG 4.0 and 3.1) and scaling on SteamOS devices (Steam Deck, Legion Go S, Steam Machine …), as a Decky plugin, with the
 settings of Lossless Scaling's *Frame Generation* and *Scaling* panels and nothing else. Frame
 generation and scaling work on their own or together.
 
@@ -42,14 +42,24 @@ As in Lossless Scaling's *Frame Generation* panel:
 
 | Setting | Default | |
 |---|---|---|
-| Type | Off | *Off* or *LSFG 3.1*, the only LSFG version available on Linux. Switches instantly while the game runs. With Off the game runs untouched and without a frame limit. |
+| Type | Off | *Off*, *LSFG 4.0* or *LSFG 3.1*, see below. Off switches instantly while the game runs; another LSFG version needs a game restart. With Off the game runs untouched and without a frame limit. |
 | Compare | off | A/B while the game runs: real frames only, still at the limit (Fixed) or up to the target (Adaptive). Off again at the next game start. |
 | Mode | Fixed | *Fixed* multiplies the frame rate; *Adaptive* generates as many frames as needed to reach a target |
 | Multiplier | ×2 | Fixed mode: ×2, ×3 or ×4 |
 | Target | the display's highest refresh rate (e.g. 60 Deck LCD, 90 Deck OLED, 120 on a 120 Hz screen) | Adaptive mode: frames per second on screen |
 | Flow Scale | 100 % | resolution of the motion estimation; full resolution |
-| Performance | on | the lighter LSFG model, recommended on handhelds |
+| Performance | on | LSFG 3.1 only: the lighter model, recommended on handhelds |
 | Frame Rate Limit | refresh rate ÷ multiplier (e.g. 30 Deck LCD, 45 Deck OLED, 60 at 120 Hz) | Fixed mode only, not in Lossless Scaling: limits the game's real frames, see below |
+
+**LSFG 4.0 or LSFG 3.1:** LSFG 4.0 is Lossless Scaling's newest model. It needs Lossless Scaling 3.3 or newer
+from Steam's normal version (no beta branch); if it cannot start, LSFG 3.1 runs and the status says so. It has no
+Performance variant and needs more GPU time than LSFG 3.1 with *Performance*, so LSFG 3.1 stays the default and is the
+better fit where the GPU is already busy. If LSFG 4.0 is uneven or costs too much, lower *Flow Scale* or the base frame
+rate limit first. LSFG 4.0's support comes from MAKO's unofficial port.
+
+With VRR, a generated image is shown the moment the GPU has finished it. The engine therefore checks with LSFG 4.0
+whether the images are ready in time and, if they often are not, shows all frames slightly later (at most half the
+time between two frames on screen), so the spacing stays even.
 
 **Frame Rate Limit:** in *Fixed* mode the plugin holds the game's real frames: on a screen without VRR
 real frames × multiplier should match the refresh rate (30 × 2 = 60 on the Deck LCD, 45 × 2 = 90 on the Deck OLED).
@@ -128,8 +138,8 @@ In every case:
 ## How it works
 
 The Vulkan part is the [MAKO Renderer](https://github.com/eugeniosegala/MAKO) layer (GPL-3.0-or-later),
-which loads LSFG and LS1 from your Lossless Scaling installation. The plugin builds it from source with four
-changes: MAKO's own scaler is replaced by AMD FidelityFX Super Resolution 1, Steam's frame limit works
+which loads LSFG and LS1 from your Lossless Scaling installation. The plugin builds it from source with five
+changes: LSFG 4.0 support is taken from MAKO Renderer 5.9.0 (only the model part, not its frame scheduler), MAKO's own scaler is replaced by AMD FidelityFX Super Resolution 1, Steam's frame limit works
 while scaling, *Compare* keeps the limit while frame generation is off, and the real frames are paced by
 lumen-tools' frame pacer (MIT, `src/steadyframe/` in the patch)
 (`patches/mako-5.0.0-fsr1.patch`, `scripts/build-engine.sh`). MAKO's own frame generation model and its
@@ -184,6 +194,7 @@ Needs git, curl, xz, Python 3, glslangValidator, CMake, Ninja, a C++20 compiler 
   PancakeTAS's [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) – the engine (GPL-3.0-or-later)
 - [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) by THS – LSFG and LS1
   (not included; your own copy is used)
+- [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) and SPIRV-Headers – The Khronos Group (Apache-2.0, MIT)
 - AMD FidelityFX Super Resolution 1 – Advanced Micro Devices, Inc. (MIT)
 - Frame pacer – lumen-tools (MIT)
 - [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader), its plugin template and
@@ -195,5 +206,5 @@ Needs git, curl, xz, Python 3, glslangValidator, CMake, Ninja, a C++20 compiler 
 ## License
 
 The plugin's own code is BSD-3-Clause, see [LICENSE](LICENSE). The bundled engine (`bin/engine`) is a
-modified MAKO Renderer and stays under **GPL-3.0-or-later**; its source is MAKO's `render-v5.0.0` tag plus
+modified MAKO Renderer and stays under **GPL-3.0-or-later**; its source is MAKO's `render-v5.0.0` tag (LSFG 4.0 parts from `render-v5.9.0`) plus
 `patches/mako-5.0.0-fsr1.patch` in this repository. Third-party notices in [THIRD_PARTY.md](THIRD_PARTY.md), licence texts in `licenses/`.

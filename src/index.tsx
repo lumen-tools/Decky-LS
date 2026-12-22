@@ -21,9 +21,10 @@ import { MangoFlatpakSection } from "./flatpak";
 // backend
 // ---------------------------------------------------------------------------------------------
 
-// Lossless Scaling's "Frame Generation" panel (Type: always LSFG 3.1)
+// Lossless Scaling's "Frame Generation" panel (Type: fg and lsfg_model together)
 interface Profile {
-  fg: "off" | "lsfg";
+  fg: "off" | "lsfg"; // switches live
+  lsfg_model: "3.1" | "4.0"; // fixed when the game starts
   mode: "fixed" | "adaptive";
   multiplier: number;
   target: number;
@@ -50,6 +51,7 @@ interface Status {
   mangohud?: boolean; // MangoHud's Vulkan layer is installed: it holds the real frames (Fixed)
   refresh: number;
   dll: string | null;
+  lsfg40?: boolean | null; // this Lossless Scaling brings LSFG 4.0 (null: could not be read)
   error: string | null;
 }
 
@@ -99,6 +101,8 @@ interface Live {
   multiplier?: number;
   target?: number;
   restart_needed?: boolean;
+  lsfg_model?: string | null; // the model that runs
+  lsfg_fallback?: boolean; // LSFG 4.0 could not start: 3.1 runs
   real_fps?: number;
   output_fps?: number;
   menu_pause?: boolean;
@@ -345,9 +349,10 @@ const TONE_COLOR: Record<Tone, string> = {
 
 function modeText(live: Live): string {
   const mode = live.adaptive ? `Adaptive, target ${live.target}` : `Fixed ×${live.multiplier}`;
-  if (live.real_fps === undefined) return `LSFG 3.1 · ${mode}`;
+  const model = `LSFG ${live.lsfg_model ?? "3.1"}`;
+  if (live.real_fps === undefined) return `${model} · ${mode}`;
   const out = live.output_fps !== undefined ? ` → ~${live.output_fps} FPS` : "";
-  return `${live.real_fps} real FPS${out} · ${mode}`;
+  return `${live.real_fps} real FPS${out} · ${model} · ${mode}`;
 }
 
 function describe(live: Live | null, enabled: boolean, launchOk: boolean): { tone: Tone; title: string; detail?: string } {
@@ -511,6 +516,12 @@ function GameLine({ app, live, enabled, launchOk }: { app: RunningApp; live: Liv
           game just before; generation resumes when you return.
         </div>
       )}
+      {enabled && live?.lsfg_fallback && (
+        <div style={{ color: TONE_COLOR.yellow }}>
+          LSFG 4.0 could not start, so LSFG 3.1 runs. LSFG 4.0 needs the current Lossless Scaling from Steam (3.3 or newer,
+          no beta branch).
+        </div>
+      )}
       {restart && <div style={{ color: TONE_COLOR.yellow }}>Restart the game to apply your changes.</div>}
     </div>
   );
@@ -614,7 +625,11 @@ function FrameGeneration({
   mangohud,
   rates,
   free,
+  lsfg40,
+  runningModel,
 }: {
+  lsfg40?: boolean | null;
+  runningModel?: string | null; // the LSFG model of the running game
   rates: number[];
   free: boolean; // external display or VRR: every frame rate allowed
   disabled?: boolean;
@@ -635,16 +650,23 @@ function FrameGeneration({
         label="Type"
           disabled={disabled}
         description={
-          p.fg === "lsfg"
-            ? "Lossless Scaling's frame generation. Switches instantly while the game runs."
-            : "Off – real frames only. Switches instantly while the game runs."
+          p.fg !== "lsfg"
+            ? "Off – real frames only. Switches instantly while the game runs."
+            : p.lsfg_model === "4.0" && lsfg40 === false
+              ? "Your Lossless Scaling has no LSFG 4.0, so LSFG 3.1 runs. Update it in Steam (3.3 or newer, no beta branch)."
+              : runningModel && runningModel !== p.lsfg_model
+                ? `The game runs with LSFG ${runningModel}. Restart it to change to LSFG ${p.lsfg_model}.`
+                : p.lsfg_model === "4.0"
+                  ? "The newest model. Needs more GPU time than LSFG 3.1 with Performance. Off switches instantly, another version needs a game restart."
+                  : "Off switches instantly while the game runs, another version needs a game restart."
         }
         rgOptions={[
           { data: "off", label: "Off" },
-          { data: "lsfg", label: "LSFG 3.1" },
+          { data: "4.0", label: "LSFG 4.0" },
+          { data: "3.1", label: "LSFG 3.1" },
         ]}
-        selectedOption={p.fg}
-        onChange={(o) => set("fg", o.data)}
+        selectedOption={p.fg === "off" ? "off" : (p.lsfg_model ?? "3.1")}
+        onChange={(o) => (o.data === "off" ? set("fg", "off") : patch({ fg: "lsfg", lsfg_model: o.data }))}
       />
     </PanelSectionRow>
   );
@@ -818,14 +840,17 @@ function FrameGeneration({
           onChange={(n) => set("flow_scale", n, true)}
         />
       </PanelSectionRow>
-      <PanelSectionRow>
-        <ToggleField
-          label="Performance"
-          description="Lighter LSFG model: much less GPU load, slightly lower quality. Recommended on the Steam Deck and other handhelds."
-          checked={p.performance}
-          onChange={(v) => set("performance", v)}
-        />
-      </PanelSectionRow>
+      {/* LSFG 4.0 has no lighter variant */}
+      {p.lsfg_model !== "4.0" && (
+        <PanelSectionRow>
+          <ToggleField
+            label="Performance"
+            description="Lighter LSFG 3.1 model: much less GPU load, slightly lower quality. Recommended on the Steam Deck and other handhelds."
+            checked={p.performance}
+            onChange={(v) => set("performance", v)}
+          />
+        </PanelSectionRow>
+      )}
       <PanelSectionRow>
         <ButtonItem layout="below" onClick={onReset}>
           Reset to defaults
@@ -995,7 +1020,7 @@ function MainContent({ openGames }: { openGames: () => void }) {
       if (seq === saveSeq.current) sentProfile.current = null;
     }
   };
-  const FG_KEYS: (keyof Profile)[] = ["fg", "mode", "multiplier", "target", "flow_scale", "performance", "limit", "limit_method"];
+  const FG_KEYS: (keyof Profile)[] = ["fg", "lsfg_model", "mode", "multiplier", "target", "flow_scale", "performance", "limit", "limit_method"];
   const SCALING_KEYS: (keyof Profile)[] = ["scaling", "scale_mode", "scale_factor", "sharpness"];
 
   const refreshStatus = useCallback(async () => setStatus(await getStatus()), []);
@@ -1222,6 +1247,8 @@ function MainContent({ openGames }: { openGames: () => void }) {
             refresh={rates[rates.length - 1] ?? status?.refresh ?? 60}
             rates={rates}
             free={!!live?.external || steamNote.vrr}
+            lsfg40={status?.lsfg40}
+            runningModel={live?.lsfg_fallback ? null : live?.lsfg_model}
             onChange={saveKeys(FG_KEYS)}
             onReset={async () => setGame(await resetGameProfile(app.appid))}
             compare={game.compare}

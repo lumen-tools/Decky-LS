@@ -9,7 +9,9 @@
   Resolution 1 in two passes (EASU, then RCAS); Steam's frame limit (a longer refresh cycle or a
   lowered display refresh) is held for the game while MAKO keeps it off Gamescope's WSI layer, and
   reported in the log when `MAKO_REPORT_REFRESH_CYCLE=1` is set; and a `frame_generation_compare` setting keeps the base frame
-  rate limit while frame generation is off. The complete change is
+  rate limit while frame generation is off. Since Decky LS 1.7.3 the frame generation backend
+  (`engine/mako-backend`) and the helpers it needs come from MAKO Renderer 5.9.0 (tag `render-v5.9.0`, commit
+  `45ce953900bf34aab588b996b9c43ec20eeb3799`), which adds LSFG 4.0. The complete change is
   `patches/mako-5.0.0-fsr1.patch` (also shipped as `bin/engine/licenses/mako-5.0.0-fsr1.patch`).
 - Files: `libmako-render.so` (64- and 32-bit), built from source by `scripts/build-engine.sh`;
   `mako-launch` and the Vulkan layer manifests unmodified from the release archive
@@ -21,6 +23,14 @@
   Hoehrmann, Steam Deck Homebrew components) in `bin/engine/licenses/MAKO-LICENSE.md`.
 - Corresponding source: MAKO's tag `render-v5.0.0` (commit
   `61f9dc4dca37bdd46bf3c7d0c833ee5301bc8e9b`) plus the patch above.
+
+## SPIRV-Tools and SPIRV-Headers (linked into the layer)
+
+The layer converts Lossless Scaling's shaders at runtime with the Khronos Group's SPIRV-Tools
+(https://github.com/KhronosGroup/SPIRV-Tools, commit `33e02568181e3312f49a3cf33df470bf96ef293a`, Apache License 2.0)
+and SPIRV-Headers (https://github.com/KhronosGroup/SPIRV-Headers, commit
+`2a611a970fdbc41ac2e3e328802aed9985352dca`), both unmodified. Licence texts:
+`bin/engine/licenses/SPIRV-Tools-LICENSE.txt` and `SPIRV-Headers-LICENSE.txt`.
 
 ## MangoHud (used, not bundled)
 

@@ -13,6 +13,9 @@
 # so the game's present call no longer waits for them; calls on the game's queue are serialized.
 # With scaling (MAKO's Wayland surface to gamescope) the outputs carry the grid times to gamescope
 # as display deadlines.
+# LSFG 4.0 comes from MAKO Renderer 5.9.0: its frame generation backend (engine/mako-backend) and
+# what that needs, not its scheduler, so the pacing above stays the same. LSFG 4.0 falls back to
+# LSFG 3.1, and with VRR its outputs move back a little when their GPU work is not finished in time.
 #
 # The Vulkan layer is built from source for 64- and 32-bit games; mako-launch, the layer manifests
 # and MAKO's license files come unmodified from the official release archive. Output: bin/engine.
@@ -28,6 +31,9 @@ RELEASE_URL="https://github.com/eugeniosegala/MAKO/releases/download/$TAG/MAKO-R
 RELEASE_SHA256=c59eda9681aab614474fc74a99194fe6445190fcea500eed89367e09b299fb9f
 SOURCE_COMMIT=61f9dc4dca37bdd46bf3c7d0c833ee5301bc8e9b
 HEADERS_TAG=v1.4.365
+# Converts Lossless Scaling's DirectX shaders to half precision; the versions MAKO 5.9.0 pins
+SPIRV_TOOLS_COMMIT=33e02568181e3312f49a3cf33df470bf96ef293a
+SPIRV_HEADERS_COMMIT=2a611a970fdbc41ac2e3e328802aed9985352dca
 PATCH="$here/patches/mako-$VERSION-fsr1.patch"
 
 work="$(mktemp -d)"
@@ -39,10 +45,21 @@ git -C "$work/mako" apply --whitespace=nowarn "$PATCH"
 python3 "$work/mako/engine/scripts/generate-spatial-scaling-spirv.py"
 git -c advice.detachedHead=false clone -q --depth 1 -b "$HEADERS_TAG" https://github.com/KhronosGroup/Vulkan-Headers "$work/vkh"
 
+fetch() {  # fetch <KhronosGroup repository> <commit> <dir>
+  mkdir -p "$3"
+  git -C "$3" init -q
+  git -C "$3" fetch -q --depth 1 "https://github.com/KhronosGroup/$1" "$2"
+  git -C "$3" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  [ "$(git -C "$3" rev-parse HEAD)" = "$2" ] || { echo "unexpected $1 commit" >&2; exit 1; }
+}
+fetch SPIRV-Tools "$SPIRV_TOOLS_COMMIT" "$work/spirv-tools"
+fetch SPIRV-Headers "$SPIRV_HEADERS_COMMIT" "$work/spirv-tools/external/spirv-headers"
+
 build() {  # build <dir> [compiler flags]
   dir="$1"; shift
   CFLAGS="$*" CXXFLAGS="$*" LDFLAGS="$*" cmake -S "$work/mako/engine" -B "$work/$dir" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release -DMAKO_BUILD_CLI=OFF -DBUILD_TESTING=OFF \
+    -DMAKO_LSFG_FP16_TOOLS_SOURCE="$work/spirv-tools" \
     -DMAKO_VULKAN_HEADERS_INCLUDE_DIR="$work/vkh/include" >/dev/null
   ninja -C "$work/$dir" mako-render >/dev/null
 }
@@ -67,6 +84,8 @@ strip --strip-unneeded "$out/lib/libmako-render.so" "$out/lib32/libmako-render.s
 cp "$work/release/share/doc/mako-render/LICENSE.md" "$out/licenses/MAKO-LICENSE.md"
 cp "$work/release/share/doc/mako-render/THIRD_PARTY_NOTICES.md" "$out/licenses/MAKO-THIRD_PARTY_NOTICES.md"
 sed -n '1,/^\/\/ MIT LICENSE/p' "$work/mako/engine/mako-render/src/shaders/ffx_a.h" > "$out/licenses/AMD-FSR1-LICENSE.txt"
+cp "$work/spirv-tools/LICENSE" "$out/licenses/SPIRV-Tools-LICENSE.txt"
+cp "$work/spirv-tools/external/spirv-headers/LICENSE" "$out/licenses/SPIRV-Headers-LICENSE.txt"
 cp "$PATCH" "$out/licenses/"
-echo "$VERSION+fsr2.2" > "$out/VERSION"
+echo "$VERSION+fsr2.3" > "$out/VERSION"
 echo "engine: MAKO Renderer $VERSION with FSR 1 -> $out"

@@ -1,7 +1,7 @@
 """
 Decky LS backend.
 
-Lossless Scaling frame generation (LSFG 3.1) on the Steam Deck, with the settings of Lossless
+Lossless Scaling frame generation (LSFG 4.0 and 3.1) on the Steam Deck, with the settings of Lossless
 Scaling's "Frame Generation" panel. The frames are made by the LSFG model in the user's own copy of
 Lossless Scaling (Lossless.dll from the Steam library); nothing of Lossless Scaling ships here.
 
@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -790,15 +791,18 @@ def _display_info() -> dict:
     return {"external": True, "rates": [hz] if hz else [], "max_hz": hz, "builtin_rates": builtin}
 
 
-# Lossless Scaling's "Frame Generation" panel. Type is always LSFG 3.1, the only one on Linux.
+# Lossless Scaling's "Frame Generation" panel. Type (Off / LSFG 4.0 / LSFG 3.1) is stored as two
+# values: fg switches live, lsfg_model needs a game restart.
 DEFAULT_PROFILE = {
     # turning a game on only prepares it: frame generation and scaling are switched on by hand
-    "fg": "off",              # Frame Generation type: Off / LSFG 3.1
+    "fg": "off",              # Frame Generation: off / on
+    # 3.1 stays the default: with Performance on it needs the least GPU time on handhelds
+    "lsfg_model": "3.1",      # 3.1 / 4.0 (Lossless Scaling 3.3 or newer)
     "mode": "fixed",          # Mode: Fixed / Adaptive
     "multiplier": 2,          # Multiplier (Fixed)
     "target": 60,             # Target (Adaptive): the screen's refresh rate (default_profile())
     "flow_scale": 100,        # Flow Scale in percent: full at the Deck's 800p
-    "performance": True,      # Performance: the lighter LSFG model, recommended on the Deck's GPU
+    "performance": True,      # Performance: the lighter LSFG 3.1 model, recommended on the Deck's GPU
     # Fixed mode: limit for the game's real frames (0 = off). Steam's limit acts after frame
     # generation, so on a screen without VRR this keeps base x multiplier at the refresh rate.
     "limit": 30,              # refresh rate / multiplier (default_profile())
@@ -822,13 +826,15 @@ def default_profile() -> dict:
     return p
 
 # need a game restart: they change the layer set, the resources MAKO sets up or the swapchain size
-# (Frame Generation is set up whenever Lossless.dll is there, so its Type switches live)
+# (Frame Generation is set up whenever Lossless.dll is there, so it switches on and off live; for
+# another LSFG model the engine itself reports whether the running game needs a restart)
 RESTART_KEYS = ("scaling", "scale_mode", "scale_factor")
 # MAKO's highest factor. With Auto, MAKO caps it at Gamescope's output size (aspect ratio kept),
 # recomputed whenever the game creates its swapchain, so in-game resolution changes follow.
 AUTO_SCALE_FACTOR = 200
 CHOICES = {
     "fg": ("off", "lsfg"),
+    "lsfg_model": ("3.1", "4.0"),
     "mode": ("fixed", "adaptive"),
     "scaling": ("off", "ls1", "ls1-performance", "fsr"),
     "scale_mode": ("auto", "custom"),
@@ -951,6 +957,67 @@ def find_lossless_dll():
     return None
 
 
+# Lossless.dll holds each LSFG 4.0 shader as a raw data resource with one of these numbers
+LSFG40_RESOURCES = range(401, 433)
+_lsfg40_cache = {}
+
+
+def _pe_raw_data_ids(path: str) -> set:
+    """The numbers of a DLL's raw data resources (RT_RCDATA). Only its headers are read."""
+    with open(path, "rb") as fh:
+        def read(offset: int, size: int) -> bytes:
+            fh.seek(offset)
+            data = fh.read(size)
+            if len(data) != size:
+                raise ValueError("truncated DLL")
+            return data
+
+        if read(0, 2) != b"MZ":
+            raise ValueError("not a DLL")
+        pe = struct.unpack("<I", read(0x3C, 4))[0]
+        head = read(pe, 24)
+        if head[:4] != b"PE\0\0":
+            raise ValueError("not a DLL")
+        sections, optional_size = struct.unpack("<H", head[6:8])[0], struct.unpack("<H", head[20:22])[0]
+        magic = struct.unpack("<H", read(pe + 24, 2))[0]
+        # data directory 2 is the resource table
+        rva = struct.unpack("<I", read(pe + 24 + (112 if magic == 0x20B else 96) + 16, 4))[0]
+        root = None
+        for i in range(sections):
+            size, start, raw_size, raw = struct.unpack("<IIII", read(pe + 24 + optional_size + 40 * i + 8, 16))
+            if start <= rva < start + max(size, raw_size):
+                root = raw + rva - start
+        if not rva or root is None:
+            return set()
+
+        def entries(offset: int):
+            named, numbered = struct.unpack("<HH", read(offset + 12, 4))
+            data = read(offset + 16 + 8 * named, 8 * numbered)
+            return struct.iter_unpack("<II", data)
+
+        for kind, sub in entries(root):
+            if kind == 10 and sub & 0x80000000:
+                return {number for number, _ in entries(root + (sub & 0x7FFFFFFF))}
+        return set()
+
+
+def has_lsfg40(dll):
+    """Whether this Lossless Scaling brings LSFG 4.0 (3.3 or newer); None: could not be read."""
+    if not dll:
+        return None
+    try:
+        st = os.stat(dll)
+        key = (dll, st.st_mtime_ns, st.st_size)
+        if key not in _lsfg40_cache:
+            found = _pe_raw_data_ids(dll).issuperset(LSFG40_RESOURCES)
+            _lsfg40_cache.clear()
+            _lsfg40_cache[key] = found
+        return _lsfg40_cache[key]
+    except (OSError, ValueError, struct.error) as err:
+        decky.logger.warning(f"Lossless.dll could not be read: {err}")
+        return None
+
+
 # ---------------------------------------------------------------------------------------------
 # settings -> MAKO configuration
 # ---------------------------------------------------------------------------------------------
@@ -1047,6 +1114,8 @@ def profile_to_toml(appid: str, game: dict, dll_found: bool = True, compare: boo
         f"name = {_toml_str(appid)}",
         # only LSFG: never MAKO's own model
         'frame_generation_model = "lossless-scaling"',
+        # fixed when the game starts; without LSFG 4.0 in the DLL the engine runs 3.1
+        f'lsfg_model = "lsfg-{p["lsfg_model"]}"',
         # set up whenever LSFG can run, so Frame Generation's Type switches on and off live;
         # without Lossless.dll none at all (scaling only, FSR needs no DLL)
         f"frame_generation_provisioned = {'true' if dll_found or fg else 'false'}",
@@ -1516,6 +1585,10 @@ def live_status(appid: str, changed: float = 0, compare: bool = False) -> dict:
     out = {
         **base,
         "model": profile.get("frame_generation_model"),
+        "lsfg_model": str(applied.get("lsfg_model") or "").replace("lsfg-", "") or None,
+        # LSFG 4.0 was chosen, but the engine could not start it and runs 3.1
+        "lsfg_fallback": bool(applied.get("lsfg_model") == "lsfg-3.1" and requested.get("lsfg_model") == "lsfg-4.0"
+                              and not pending.get("process_restart")),
         "adaptive": bool(profile.get("adaptive")),
         "multiplier": profile.get("multiplier"),
         "target": profile.get("target_fps"),
@@ -1873,6 +1946,7 @@ class Plugin:
                 "mangohud": mangohud_layer() is not None,
                 "refresh": display_info()["max_hz"] or 60,
                 "dll": dll,
+                "lsfg40": has_lsfg40(dll),
             }
         st = await self._run(status)
         st["error"] = self.engine_error
@@ -1963,7 +2037,7 @@ class Plugin:
         appid = valid_appid(appid)
         fresh = default_profile()
         cur = self.store.effective_profile(appid)
-        for key in ("fg", "scaling", "scale_mode", "scale_factor", "sharpness"):
+        for key in ("fg", "lsfg_model", "scaling", "scale_mode", "scale_factor", "sharpness"):
             fresh[key] = cur[key]
         return await self.set_game_profile(appid, fresh)
 
