@@ -1362,7 +1362,12 @@ function MainContent({ openGames }: { openGames: () => void }) {
           <PanelSectionRow>
             <ToggleField
               label="Set Steam's refresh rate"
-              description="While the plugin limits the game (frame generation, or scaling only): turns Steam's frame limit off and sets the refresh rate that fits the frames on screen (built-in screen)."
+              description={
+                steamNote.vrr
+                  ? "Greyed out because VRR is on: the screen follows the frame rate by itself, so there is no refresh rate to fit. Steam's frame limit still stays off."
+                  : "Built-in screen, while the plugin limits the game: sets the refresh rate that fits the frames on screen. Turned off, you set it yourself; Steam's frame limit stays off either way."
+              }
+              disabled={steamNote.vrr}
               checked={auto}
               onChange={async (on: boolean) => {
                 setAuto(await setSteamAuto(on));

@@ -95,9 +95,10 @@ against the plugin's limit. While frames are generated, the plugin turns on *Dis
 Performance) and sets the refresh rate that fits the frames on screen: real frames × multiplier in Fixed
 (e.g. 60 Hz for 30 × 2 = 60 FPS), the target in Adaptive, the real frames in Compare. It works on the built-in
 screen of the device; when the game ends, Steam's settings go back to what they were.
-The Base FPS and Target sliders only offer values that fit the screen, like Steam's own slider. With VRR on in
-Steam, only Steam's frame limit is turned off; external displays are left alone (a box names the rates that
-fit). Same code as Decky Mango Limiter.
+The Base FPS and Target sliders only offer values that fit the screen, like Steam's own slider. With *Set Steam's refresh rate* off, the plugin still keeps Steam's frame limit off, only the refresh rate is then yours to set.
+With VRR on in Steam the switch is greyed out: the screen follows the frame rate by itself, Steam's frame limit is
+turned off and a built-in screen stays at its highest refresh rate. External displays without VRR are left alone (a
+box names the rates that fit). Same code as Decky Mango Limiter.
 
 | You use | Limit with | Steam's frame limit |
 |---|---|---|

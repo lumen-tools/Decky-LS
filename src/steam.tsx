@@ -483,7 +483,10 @@ export async function syncSteam() {
     zeroApp = app.appid;
     zeroSince = Date.now();
   }
-  if (!t.auto || (t.external && !perfState?.vrr) || t.limit <= 0)
+  // The switch "Set Steam's refresh rate" (t.auto) is only about the refresh rate: Steam's frame limit
+  // is kept off while the plugin limits, also with the switch off. Before, switching it off even turned
+  // Steam's limit back on.
+  if ((t.external && !perfState?.vrr) || t.limit <= 0)
     return clearSteam(t.limit > 0 || Date.now() - zeroSince >= 10000 ? app.appid : "", t.external);
   // while the slider moves, wait until the frame rate stays the same for 1.5 s
   if (t.limit !== pendingLimit) {
@@ -504,7 +507,9 @@ export async function syncSteam() {
   // Frames that fit no refresh rate (e.g. more than the screen shows): the highest one too. Before,
   // the plugin then set nothing and Steam kept its last value, also its lowest (Legion Go S, 48 Hz).
   const maxHz = rates.length > 0 ? rates[rates.length - 1] : 0;
-  const hz = t.external ? 0 : perfState?.vrr ? maxHz : fittingRefresh(t.limit, rates) || maxHz;
+  // With the switch off and no VRR the refresh rate is the user's (0: left alone). With VRR the switch
+  // has no say (it is greyed out): there is nothing to fit.
+  const hz = t.external ? 0 : perfState?.vrr ? maxHz : t.auto ? fittingRefresh(t.limit, rates) || maxHz : 0;
   // A game started (or another one)
   if (session && session.appid !== app.appid) restoreSteam();
   session ??= { appid: app.appid };
@@ -823,12 +828,10 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
     return (
       <Note color={TONE.green}>
         VRR is on: the screen follows the frame rate, so any frame rate looks even.{" "}
-        {auto
-          ? `The plugin keeps Steam's frame limit off${external ? "" : " and the refresh rate at its highest"}.`
-          : `Turn off Steam's frame limit${external ? "" : " and set the highest refresh rate"} (… → Performance).`}
+        {`The plugin keeps Steam's frame limit off${external ? "" : " and the refresh rate at its highest"}.`}
       </Note>
     );
-  if (!auto || external || output <= 0) return <SteamLimitHint output={output} rates={rates} />;
+  if (external || output <= 0) return <SteamLimitHint output={output} rates={rates} />;
   if (problem)
     return (
       <>
@@ -836,6 +839,16 @@ export function SteamPart({ output, rates, auto, external, note, problem, vrr }:
         <SteamLimitHint output={output} rates={rates} />
       </>
     );
+  // the switch is off: the plugin only keeps Steam's frame limit off, the refresh rate is set by hand
+  if (!auto) {
+    const fitting = rates.filter((r) => fits(output, r)).sort((a, b) => b - a).slice(0, 2);
+    return (
+      <Note color={TONE.green}>
+        The plugin keeps Steam's frame limit off. You set the refresh rate yourself (… → Performance)
+        {fitting.length > 0 ? `: ${fitting.join(" or ")} Hz fit ${output} FPS on screen.` : "."}
+      </Note>
+    );
+  }
   if (rates.length === 0)
     return <Note>The screen's refresh rates could not be read yet.</Note>;
   if (hz === 0)
