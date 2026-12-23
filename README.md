@@ -13,6 +13,12 @@ from Steam for LSFG and LS1. It only has to be installed, not started: the plugi
 > **Not affiliated with or endorsed by Lossless Scaling (THS), AMD, Valve or the MAKO project.**
 > "Lossless Scaling", "AMD", "FidelityFX", "FSR", "Steam" and "Steam Deck" are trademarks of their owners.
 
+<p align="center">
+  <img src="docs/images/screenshot.png" width="320" alt="Decky LS in the Quick Access Menu">
+  <br>
+  <sub>The plugin's own interface, rendered outside of Steam with example values.</sub>
+</p>
+
 ## Use
 
 1. Install the plugin (Decky → Settings → Developer → *Install plugin from ZIP*).
