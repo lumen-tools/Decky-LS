@@ -437,25 +437,39 @@ function clearSteam(appid = "", external = false) {
   }
 }
 
-// After a change: what Steam holds now (its state arrives through RegisterForStateChanges).
+// Whether Steam holds what the plugin set, for the note in the panel. Steam's quick menu settings count
+// first (what its Performance menu shows). A refresh rate Steam does not report (0) is no mismatch: seen on
+// a Legion Go S after turning VRR off in a running game, where Steam had taken everything (limit off,
+// 120 Hz in its menu) and the panel still said "Steam did not take it".
+let lastHolds = "";
+function readSteam(hz: number) {
+  const s = perfState;
+  const c = clientSettings();
+  const menuHz = Number(c?.gamescope_display_refresh_rate ?? 0);
+  const limitOn = c?.gamescope_disable_framelimit === false || !!s?.fpsLimitEnabled;
+  const reported = [menuHz, s?.hz ?? 0].filter((v) => v > 0);
+  const hzWrong = hz > 0 && reported.length > 0 && !reported.includes(hz);
+  const was = steamNote + steamProblem;
+  if (limitOn || hzWrong) {
+    steamNote = "";
+    steamProblem = `Steam did not take it (frame limit ${limitOn ? "on" : "off"}${reported.length > 0 ? `, ${reported[0]} Hz` : ""}).`;
+  } else {
+    const shown = hz || reported[0] || 0;
+    steamNote = `Steam: frame limit off${shown > 0 ? `, ${shown} Hz` : ""}`;
+    steamProblem = "";
+  }
+  const line = `${limitOn || hzWrong ? "Steam kept" : "Steam holds"}: limit ${limitOn ? "on" : "off"}, menu ${menuHz || "?"} Hz, state ${s?.hz || "?"} Hz, wanted ${hz || "-"} Hz (profile ${s?.profileGameId ?? "?"}, VRR ${s?.vrr ? "on" : "off"})`;
+  if (line !== lastHolds) log((lastHolds = line));
+  if (steamNote + steamProblem !== was) notifyPerf();
+}
+
+// After a change (Steam's state arrives through RegisterForStateChanges).
 function checkSteam(hz: number) {
   window.setTimeout(() => {
     gamescopeState()
       .then((g) => log(`gamescope: asked ${g.refresh ?? "not set"} Hz, screen runs at ${g.output ?? "?"} Hz, frame limit ${g.fps_limit ?? "not set"}`))
       .catch(() => {});
-    const s = perfState;
-    if (!s) {
-      steamNote = hz > 0 ? `Steam: frame limit off, ${hz} Hz (sent)` : "Steam: frame limit off (sent)";
-    } else if (s.fpsLimitEnabled || (hz > 0 && s.hz !== hz)) {
-      steamNote = "";
-      steamProblem = `Steam did not take it (frame limit ${s.fpsLimitEnabled ? "on" : "off"}, ${s.hz || "?"} Hz).`;
-      log(`Steam kept: limit enabled=${s.fpsLimitEnabled} hz=${s.hz} profile=${s.profileGameId} game=${s.currentGameId}`);
-    } else {
-      steamNote = `Steam: frame limit off, ${s.hz || hz} Hz`;
-      steamProblem = "";
-      log(`Steam holds: limit off, ${s.hz} Hz (profile ${s.profileGameId})`);
-    }
-    notifyPerf();
+    if (session) readSteam(hz);
   }, 1500);
 }
 
@@ -550,7 +564,11 @@ export async function syncSteam() {
     !!perfState &&
     (perfState.fpsLimitEnabled || (hz > 0 && perfState.hz > 0 && perfState.hz !== hz) || (hz > 0 && perfState.fpsLimit > 0 && perfState.fpsLimit !== hz));
   const back = key === lastApplied && drift && Date.now() - lastSent > 5000;
-  if (key === lastApplied && !back) return;
+  if (key === lastApplied && !back) {
+    // checked again on every round, so a note never stays after Steam's settings changed (e.g. VRR off)
+    if (Date.now() - lastSent > 2000) readSteam(hz);
+    return;
+  }
   const sendHz = hz;
   if (back) log(`Steam changed (frame limit ${perfState!.fpsLimitEnabled ? "on" : "off"}, ${perfState!.hz} Hz): setting it again`);
   lastApplied = key;
