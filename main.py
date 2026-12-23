@@ -29,6 +29,7 @@ import os
 import re
 import shutil
 import struct
+import stat
 import subprocess
 import tempfile
 import time
@@ -1592,16 +1593,39 @@ def trim_log(appid: str):
         pass
 
 
+def _tail(path: str, seen: set) -> str:
+    """The end of a log file; empty for anything else (pipe, terminal) and for a file already read."""
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) in seen:
+            return ""
+        with open(path, "rb") as fh:
+            fh.seek(max(0, st.st_size - TAIL_BYTES))
+            text = fh.read(TAIL_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    seen.add((st.st_dev, st.st_ino))
+    return text
+
+
+def _log_text(appid: str) -> str:
+    """MAKO writes to the game's stderr, which the wrapper points at this plugin's log. Some games
+    point it elsewhere once they run: native Unity games (Easy Red 2) at their own Player.log. So
+    also the file that the drawing process has as its stderr now; that one is only read, never trimmed."""
+    seen = set()
+    texts = [_tail(_log_path(appid), seen)]
+    sess = _read_session(appid)
+    for rec in _runtime_records(appid, sess["start"]) if sess else []:
+        if _env_has(rec["pid"], appid):
+            texts.append(_tail(f"/proc/{rec['pid']}/fd/2", seen))
+    return "\n".join(t for t in texts if t)
+
+
 def _read_log(appid: str) -> dict:
     """Last problem line, the game's own present rate and the last adaptive plan from MAKO's log."""
     trim_log(appid)
-    try:
-        path = _log_path(appid)
-        size = os.path.getsize(path)
-        with open(path, "rb") as fh:
-            fh.seek(max(0, size - TAIL_BYTES))
-            text = fh.read().decode("utf-8", errors="replace")
-    except OSError:
+    text = _log_text(appid)
+    if not text:
         return {}
     out, presents, last_end = {}, {}, 0
     suspended = False  # MAKO pauses generation while the Steam menu (this panel too) has focus
@@ -1740,6 +1764,9 @@ def live_status(appid: str, changed: float = 0, compare: bool = False) -> dict:
                     return {**out, "state": "at_target"}
             elif not out["adaptive"] and isinstance(out["multiplier"], int):
                 out["output_fps"] = real * out["multiplier"]
+        else:
+            # no frame rate to show: the panel says why instead of leaving it out
+            out["fps_missing"] = "menu" if log.get("suspended") else "starting" if age < 30 else "log"
         return {**out, "state": "active"}
     return {**out, "state": "preparing", "problem": rec.get("reason")}
 

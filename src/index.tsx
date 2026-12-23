@@ -107,6 +107,7 @@ interface Live {
   lsfg_fallback?: boolean; // LSFG 4.0 could not start: 3.1 runs
   real_fps?: number;
   output_fps?: number;
+  fps_missing?: "menu" | "starting" | "log"; // why there is no frame rate to show
   menu_pause?: boolean;
   scaling?: {
     active: boolean;
@@ -353,10 +354,22 @@ const TONE_COLOR: Record<Tone, string> = {
 function modeText(live: Live): string {
   const mode = live.adaptive ? `Adaptive, target ${live.target}` : `Fixed ×${live.multiplier}`;
   const model = `LSFG ${live.lsfg_model ?? "3.1"}`;
-  if (live.real_fps === undefined) return `${model} · ${mode}`;
-  const out = live.output_fps !== undefined ? ` → ~${live.output_fps} FPS` : "";
-  return `${live.real_fps} real FPS${out} · ${model} · ${mode}`;
+  return `${model} · ${mode}`;
 }
+
+// The frame rate belongs in the title: real frames → frames on screen
+function activeTitle(live: Live): string {
+  if (live.real_fps === undefined) return "Active – frame rate unknown";
+  return live.output_fps !== undefined
+    ? `Active – ${live.real_fps} → ${live.output_fps} FPS`
+    : `Active – ${live.real_fps} real FPS`;
+}
+
+const FPS_MISSING: Record<NonNullable<Live["fps_missing"]>, string> = {
+  menu: "Not measured yet: return to the game for a few seconds, then open this panel again.",
+  starting: "Not measured yet: the game has just started.",
+  log: "Frames are generated, but no frame rate from this game reaches the plugin.",
+};
 
 function describe(live: Live | null, enabled: boolean, launchOk: boolean): { tone: Tone; title: string; detail?: string } {
   if (!live) return { tone: "grey", title: "Loading status…" };
@@ -389,7 +402,7 @@ function describe(live: Live | null, enabled: boolean, launchOk: boolean): { ton
     case "active":
       return {
         tone: "green",
-        title: "Active – generating frames",
+        title: activeTitle(live),
         detail: modeText(live) + (live.mangohud && !live.adaptive ? " · real frames held by MangoHud" : ""),
       };
     case "unavailable":
@@ -512,6 +525,9 @@ function GameLine({ app, live, enabled, launchOk }: { app: RunningApp; live: Liv
       {live?.scaling && (enabled || live.scaling.active) && <ScalingLine scaling={live.scaling} />}
       {!enabled && live?.scaling?.active && (
         <div style={{ color: TONE_COLOR.yellow }}>Scaling stays active until the game restarts.</div>
+      )}
+      {live?.state === "active" && enabled && live.fps_missing && (
+        <div style={{ color: TONE_COLOR.yellow }}>{FPS_MISSING[live.fps_missing]}</div>
       )}
       {live?.menu_pause && ["active", "at_target", "settling"].includes(live.state) && (
         <div style={{ opacity: 0.6 }}>
