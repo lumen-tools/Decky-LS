@@ -19,9 +19,26 @@ from Steam for LSFG and LS1. It only has to be installed, not started: the plugi
   <sub>The plugin's own interface, rendered outside of Steam with example values.</sub>
 </p>
 
+## Install
+
+**Type:** Decky plugin, for SteamOS devices only (Steam Deck, Legion Go S, Steam Machine …). It is not in the Decky Plugin Store, and there is no Windows or Mac version.
+
+1. Install [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) if you do not have it yet.
+2. Open the Quick Access Menu (**…** button) → Decky (plug icon) → **gear icon** → **General** and turn on **Developer mode**.
+3. In the same settings, open **Developer** → **Install Plugin from URL** and enter:
+   ```
+   https://github.com/lumen-tools/Decky-LS/releases/latest/download/Decky-LS.zip
+   ```
+   Or download `Decky-LS.zip` from the [latest release](https://github.com/lumen-tools/Decky-LS/releases/latest) (in desktop mode, do not unzip it) and choose **Install Plugin from ZIP File**.
+4. For LSFG and LS1, install [Lossless Scaling](https://store.steampowered.com/app/993090/Lossless_Scaling/) from Steam (your own copy; it does not have to be started). FSR scaling works without it.
+
+**Update:** install the new version the same way, over the old one. Your settings are kept, also when updating from LS Deck.
+
+**Uninstall:** press **Remove from all games** in the plugin first (see [Uninstalling](#uninstalling)), then Decky → gear icon → **Plugins** → **⋯** next to Decky LS → **Uninstall**.
+
 ## Use
 
-1. Install the plugin (Decky → Settings → Developer → *Install plugin from ZIP*).
+1. Install the plugin (see [Install](#install)).
 2. Start a game, open the plugin and switch **Lossless Scaling** on.
 3. Restart the game once. Turning a game on only prepares it: switch on *Frame Generation* and/or
    *Scaling* below, both start off. From then on the toggle,
