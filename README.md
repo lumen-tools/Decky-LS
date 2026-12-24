@@ -122,8 +122,8 @@ As in Lossless Scaling's *Scaling* panel:
 | Setting | Default | |
 |---|---|---|
 | Type | Off | *LS1* or *LS1 Performance* (Lossless Scaling's scaler) or *FSR* (AMD FidelityFX Super Resolution 1, both passes: EASU and RCAS). Lower the resolution in the game's settings; the scaler brings it up, before frame generation. |
-| Scaling mode | Auto | *Auto* scales up to the screen size (at most 2×, aspect ratio kept) and follows resolution changes in the game; *Custom* uses the factor |
-| Factor | 1.5 | *Custom* only: 1.0–2.0 in 0.05 steps, the game's resolution × factor, at most the screen size |
+| Scaling mode | Auto | *Auto* scales up to the screen size (aspect ratio kept) and follows resolution changes in the game; *Custom* uses the factor |
+| Factor | 1.5 | *Custom* only: 1.0–10.0 in 0.05 steps, the game's resolution × factor, at most the screen size |
 | Sharpness | 90 % | |
 
 Turning scaling on or off and changing the mode or factor need a game restart; type and sharpness apply

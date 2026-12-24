@@ -3751,7 +3751,7 @@ index 9d9cd3f5..a7f824c1 100644
          return {.compatible = fp16 ? fp16Compatible : fp32Compatible, .reason = {}};
      }
 diff --git a/engine/mako-common/include/mako-common/configuration/config.hpp b/engine/mako-common/include/mako-common/configuration/config.hpp
-index b5268576..c5b67994 100644
+index b5268576..390071b2 100644
 --- a/engine/mako-common/include/mako-common/configuration/config.hpp
 +++ b/engine/mako-common/include/mako-common/configuration/config.hpp
 @@ -40,6 +40,27 @@ namespace ls {
@@ -3790,7 +3790,20 @@ index b5268576..c5b67994 100644
          static constexpr MakoFgMode makoFgMode = MakoFgMode::Balanced;
          static constexpr size_t multiplier = 2;
          static constexpr bool frameGenerationProvisioned = true;
-@@ -316,7 +338,13 @@ namespace ls {
+@@ -271,7 +293,11 @@ namespace ls {
+         static constexpr size_t minimumMultiplier = 2;
+         static constexpr size_t maximumMultiplier = 5;
+         static constexpr float minimumScalingFactor = 1.0F;
+-        static constexpr float maximumScalingFactor = 2.0F;
++        // lumen-tools: 10 like Lossless Scaling on Windows (MAKO: 2)
++        static constexpr float maximumScalingFactor = 10.0F;
++        // Where the factor sets the resolution a fixed-size surface offers the game,
++        // and for the internal display resize, MAKO's 2 stays
++        static constexpr float maximumFixedSurfaceScalingFactor = 2.0F;
+         static constexpr float minimumScalingSharpness = 0.0F;
+         static constexpr float maximumScalingSharpness = 1.0F;
+         static constexpr std::array<uint32_t, 5> gpuHeadroomPercentPresets{0, 5, 10, 15, 20};
+@@ -316,7 +342,13 @@ namespace ls {
          };
          /// allow frame synthesis to be toggled live without changing its mode
          bool frame_generation_enabled{GameConfDefaults::frameGenerationEnabled};
@@ -3804,7 +3817,7 @@ index b5268576..c5b67994 100644
          /// how often MAKO FG solves motion; Lossless Scaling ignores it
          MakoFgMode mako_fg_mode{GameConfDefaults::makoFgMode};
          /// provision the scaling engine independently from frame synthesis
-@@ -445,11 +473,22 @@ namespace ls {
+@@ -445,11 +477,22 @@ namespace ls {
      /// has no lighter variant, so only LSFG uses it.
      [[nodiscard]] constexpr bool effectivePerformanceMode(
              const GameConf& profile) noexcept {
@@ -4313,6 +4326,19 @@ index bdcc4a85..b3e9d524 100644
      )),
      pipeline_(createComputePipeline(vk,
          *this->shaderModule,
+diff --git a/engine/mako-common/tests/config_tests.cpp b/engine/mako-common/tests/config_tests.cpp
+index b79fc86d..c67c2787 100644
+--- a/engine/mako-common/tests/config_tests.cpp
++++ b/engine/mako-common/tests/config_tests.cpp
+@@ -802,7 +802,7 @@ gamescope_vrr_mode = "automatic"
+ 
+     for (const auto& [field, value] : {
+             std::pair{"scaling_factor", "0.99"},
+-            std::pair{"scaling_factor", "2.01"},
++            std::pair{"scaling_factor", "10.01"},
+             std::pair{"scaling_factor", "nan"},
+             std::pair{"scaling_sharpness", "-0.01"},
+             std::pair{"scaling_sharpness", "1.01"},
 diff --git a/engine/mako-common/tests/paths_tests.cpp b/engine/mako-common/tests/paths_tests.cpp
 index 9599e0a3..962e9c69 100644
 --- a/engine/mako-common/tests/paths_tests.cpp
@@ -9814,6 +9840,55 @@ index 6641d193..a86e15a4 100644
          vk::DescriptorSet descriptorSet;
          std::optional<vk::DescriptorPool> directDescriptorPool;
          std::vector<vk::DescriptorSet> directDescriptorSets;
+diff --git a/engine/mako-render/src/spatial_scaling_policy.hpp b/engine/mako-render/src/spatial_scaling_policy.hpp
+index ca791847..79c4b208 100644
+--- a/engine/mako-render/src/spatial_scaling_policy.hpp
++++ b/engine/mako-render/src/spatial_scaling_policy.hpp
+@@ -225,13 +225,13 @@ namespace mako::layer {
+                 uint64_t{target->width} * source.height !=
+                     uint64_t{target->height} * source.width ||
+                 static_cast<double>(target->width) / source.width >
+-                    ls::GameConfLimits::maximumScalingFactor)
++                    ls::GameConfLimits::maximumFixedSurfaceScalingFactor)
+             return std::nullopt;
+         // The existing display-target clamp selects the exact fit; using the
+         // maximum avoids rounding a fractional fit down before that clamp.
+         return SpatialScalingPolicy{
+             .enabled = true,
+-            .factor = ls::GameConfLimits::maximumScalingFactor,
++            .factor = ls::GameConfLimits::maximumFixedSurfaceScalingFactor,
+             .supersampling = false,
+             .preserveFrameGenerationSource = true,
+         };
+@@ -250,7 +250,7 @@ namespace mako::layer {
+             uint64_t{source.width} * presentation.height ==
+                 uint64_t{source.height} * presentation.width &&
+             double(presentation.width) / source.width <=
+-                ls::GameConfLimits::maximumScalingFactor;
++                ls::GameConfLimits::maximumFixedSurfaceScalingFactor;
+     }
+ 
+     /// One coherent policy snapshot used for a fixed-surface capability query.
+@@ -1116,12 +1116,17 @@ namespace mako::layer {
+             return std::nullopt;
+         }
+ 
++        // The factor picks the game's resolution here: a high one ("Auto") must not
++        // offer the game a tiny window
++        const float sourceFactor = std::min(
++            policy.factor, ls::GameConfLimits::maximumFixedSurfaceScalingFactor
++        );
+         const VkExtent2D source{
+             .width = scaledSourceDimension(
+-                capabilities.currentExtent.width, policy.factor
++                capabilities.currentExtent.width, sourceFactor
+             ),
+             .height = scaledSourceDimension(
+-                capabilities.currentExtent.height, policy.factor
++                capabilities.currentExtent.height, sourceFactor
+             ),
+         };
+         if (sameExtent(source, capabilities.currentExtent))
 diff --git a/engine/mako-render/src/steadyframe/LICENSE-MIT b/engine/mako-render/src/steadyframe/LICENSE-MIT
 new file mode 100644
 index 00000000..42924d0d
@@ -12654,7 +12729,7 @@ index faadd1cc..cb8299a2 100644
      next = current;
      next.flow_scale = 0.75F;
 diff --git a/engine/mako-render/tests/spatial_scaling_policy_tests.cpp b/engine/mako-render/tests/spatial_scaling_policy_tests.cpp
-index cd1dcdfb..b34d3e8a 100644
+index cd1dcdfb..fc406958 100644
 --- a/engine/mako-render/tests/spatial_scaling_policy_tests.cpp
 +++ b/engine/mako-render/tests/spatial_scaling_policy_tests.cpp
 @@ -407,9 +407,11 @@ int main() {
@@ -12672,6 +12747,43 @@ index cd1dcdfb..b34d3e8a 100644
  
      testVariableMemoryGraphAdmission();
      expect(spatialScalingProcessSupported(false, false, false),
+@@ -1841,7 +1843,35 @@ int main() {
+             profile, fixedCapabilities(1920, 1080)),
+         "A non-finite factor must fail closed");
+ 
+-    profile.scaling_factor = 2.01F;
++    // lumen-tools: factors above 2 fill the screen from low resolutions ...
++    profile.scaling_enabled = true;
++    profile.scaling_factor = 10.0F;
++    VkSurfaceCapabilitiesKHR lowResolution = fixedCapabilities(1280, 800);
++    lowResolution.currentExtent = {UINT32_MAX, UINT32_MAX};
++    lowResolution.maxImageExtent = {16384, 16384};
++    for (const auto& [source, target] : {
++            std::pair{VkExtent2D{320, 200}, VkExtent2D{1280, 800}},
++            std::pair{VkExtent2D{640, 360}, VkExtent2D{1920, 1080}},
++            std::pair{VkExtent2D{640, 360}, VkExtent2D{3840, 2160}},
++            std::pair{VkExtent2D{960, 600}, VkExtent2D{1280, 800}}}) {
++        const auto filled = scalingDecisionForCreate(profile, true, 1, lowResolution, source,
++            std::nullopt, std::nullopt, std::nullopt, target, true);
++        expect(filled.extents && sameExtent(filled.extents->source, source) &&
++                sameExtent(filled.extents->presentation, target),
++            "A low resolution must be scaled up to the whole screen");
++    }
++    profile.scaling_factor = 3.0F;
++    const auto custom = scalingDecisionForCreate(profile, true, 1, lowResolution, {320, 200},
++        std::nullopt, std::nullopt, std::nullopt, VkExtent2D{1280, 800}, true);
++    expect(custom.extents && sameExtent(custom.extents->presentation, {960, 600}),
++        "A custom factor above 2 must be used as it is");
++    // ... but never shrink the resolution a fixed-size surface offers the game below half
++    profile.scaling_factor = 10.0F;
++    const auto fixedHigh = selectSpatialScalingExtents(profile, fixedCapabilities(1920, 1080));
++    expect(fixedHigh && sameExtent(fixedHigh->source, {960, 540}),
++        "A fixed surface must keep offering at least half the screen's resolution");
++
++    profile.scaling_factor = 10.01F;
+     expect(!selectSpatialScalingExtents(
+             profile, fixedCapabilities(1920, 1080)),
+         "An invalid factor must fail closed even after parser validation");
 diff --git a/engine/scripts/generate-lossless-tested-models.py b/engine/scripts/generate-lossless-tested-models.py
 new file mode 100644
 index 00000000..2737cdc8

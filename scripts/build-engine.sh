@@ -87,5 +87,5 @@ sed -n '1,/^\/\/ MIT LICENSE/p' "$work/mako/engine/mako-render/src/shaders/ffx_a
 cp "$work/spirv-tools/LICENSE" "$out/licenses/SPIRV-Tools-LICENSE.txt"
 cp "$work/spirv-tools/external/spirv-headers/LICENSE" "$out/licenses/SPIRV-Headers-LICENSE.txt"
 cp "$PATCH" "$out/licenses/"
-echo "$VERSION+fsr2.3" > "$out/VERSION"
+echo "$VERSION+fsr2.4" > "$out/VERSION"
 echo "engine: MAKO Renderer $VERSION with FSR 1 -> $out"

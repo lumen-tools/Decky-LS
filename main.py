@@ -813,7 +813,7 @@ DEFAULT_PROFILE = {
     # Lossless Scaling's "Scaling" panel (restart to turn on/off or change the mode or factor)
     "scaling": "off",         # Type: Off / LS1 / LS1 Performance / FSR
     "scale_mode": "auto",     # Scaling mode: Auto (up to the screen size) / Custom (the factor)
-    "scale_factor": 150,      # hundredths: 1.00-2.00 in 0.05 steps
+    "scale_factor": 150,      # hundredths: 1.00-10.00 in 0.05 steps
     "sharpness": 90,          # percent; 90 % = FSR's RCAS at 0.2 stops, Gamescope's default
 }
 
@@ -832,7 +832,7 @@ def default_profile() -> dict:
 RESTART_KEYS = ("scaling", "scale_mode", "scale_factor")
 # MAKO's highest factor. With Auto, MAKO caps it at Gamescope's output size (aspect ratio kept),
 # recomputed whenever the game creates its swapchain, so in-game resolution changes follow.
-AUTO_SCALE_FACTOR = 200
+AUTO_SCALE_FACTOR = 1000
 CHOICES = {
     "fg": ("off", "lsfg"),
     "lsfg_model": ("3.1", "4.0"),
@@ -848,7 +848,7 @@ INTS = {
     "target": (30, 240),
     "flow_scale": (25, 100),
     "limit": (0, 240),
-    "scale_factor": (100, 200),
+    "scale_factor": (100, 1000),
     "sharpness": (0, 100),
 }
 BOOLS = ("performance",)

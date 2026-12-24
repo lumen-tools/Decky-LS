@@ -37,7 +37,7 @@ interface Profile {
   // Lossless Scaling's Scaling panel
   scaling: "off" | "ls1" | "ls1-performance" | "fsr";
   scale_mode: "auto" | "custom";
-  scale_factor: number; // hundredths, 100-200 = 1.00-2.00
+  scale_factor: number; // hundredths, 100-1000 = 1.00-10.00
   sharpness: number; // percent
 }
 
@@ -911,7 +911,7 @@ function Scaling({ profile, onChange }: { profile: Profile; onChange: (p: Profil
               description={
                 p.scale_mode === "custom"
                   ? "The game's resolution × the factor, at most the screen size. Restart the game after changing it."
-                  : "Scales the game's resolution up to the screen size (at most 2×), keeping its aspect ratio."
+                  : "Scales the game's resolution up to the screen size, keeping its aspect ratio."
               }
               rgOptions={[
                 { data: "auto", label: "Auto" },
@@ -927,15 +927,14 @@ function Scaling({ profile, onChange }: { profile: Profile; onChange: (p: Profil
                 label={`Factor  ${formatFactor(p.scale_factor)}`}
                 value={p.scale_factor}
                 min={100}
-                max={200}
+                max={1000}
                 step={5}
-                notchCount={5}
+                notchCount={4}
                 notchLabels={[
-                  { notchIndex: 0, label: "1.0", value: 100 },
-                  { notchIndex: 1, label: "1.25", value: 125 },
-                  { notchIndex: 2, label: "1.5", value: 150 },
-                  { notchIndex: 3, label: "1.75", value: 175 },
-                  { notchIndex: 4, label: "2.0", value: 200 },
+                  { notchIndex: 0, label: "1", value: 100 },
+                  { notchIndex: 1, label: "4", value: 400 },
+                  { notchIndex: 2, label: "7", value: 700 },
+                  { notchIndex: 3, label: "10", value: 1000 },
                 ]}
                 onChange={(n) => set("scale_factor", n, true)}
               />
